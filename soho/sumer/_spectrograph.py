@@ -102,9 +102,10 @@ centroid of the line is found, when the line is zeroed on its mean position.
 
 _response_min = 0.1
 """
-The least fraction of a tilt or drift which the centroids within the band of
-:meth:`SpectrographObservation.remove_tilt` or
-:meth:`SpectrographObservation.remove_drift` must measure for the search of
+The least fraction of a tilt, drift, or trend which the centroids within the
+band of :meth:`SpectrographObservation.remove_tilt`,
+:meth:`SpectrographObservation.remove_drift`, or
+:meth:`SpectrographObservation.remove_trend` must measure for the search of
 it to go on.
 
 The centroids of a line measure about a third of a tilt or more;
@@ -113,9 +114,10 @@ those of a band with no line in it hardly respond.
 
 _response_max = 2
 """
-The largest fraction of a tilt or drift which the centroids within the band of
-:meth:`SpectrographObservation.remove_tilt` or
-:meth:`SpectrographObservation.remove_drift` may measure for the search of
+The largest fraction of a tilt, drift, or trend which the centroids within the
+band of :meth:`SpectrographObservation.remove_tilt`,
+:meth:`SpectrographObservation.remove_drift`, or
+:meth:`SpectrographObservation.remove_trend` may measure for the search of
 it to go on.
 """
 
@@ -689,6 +691,123 @@ def _slope(x: np.ndarray, y: np.ndarray) -> float:
     if scatter > 0 and np.count_nonzero(kept) >= 2:
         coefficients = np.polynomial.polynomial.polyfit(x[kept], y[kept], deg=1)
     return float(coefficients[1])
+
+
+def _remove_line(
+    radiance: np.ndarray,
+    cube: np.ndarray,
+    velocity: np.ndarray,
+    in_band: np.ndarray,
+    step: float,
+    coordinate: np.ndarray,
+    span_min: float,
+    velocity_band: float,
+    fraction_bright: float,
+    num_min: int,
+    tolerance: float,
+    num_iteration: int,
+) -> None | np.ndarray:
+    """
+    The spectra with each row of the slit shifted to remove a shift of the
+    line which changes in proportion to a coordinate of the rows,
+    as :meth:`SpectrographObservation.remove_tilt` describes,
+    or :obj:`None` if nothing is to be shifted.
+
+    Parameters
+    ----------
+    radiance
+        The radiances, along the exposures, the rows, and wavelength.
+    cube
+        The radiances of the band and the columns around it,
+        as :meth:`SpectrographObservation._band` cuts them.
+    velocity
+        The Doppler velocity of the middle of each column of `cube`.
+    in_band
+        Whether each column of `cube` is within the band.
+    step
+        The velocity from one column to the next.
+    coordinate
+        The coordinate of each row.
+    span_min
+        The least span of the coordinates of the rows whose centroids are
+        measured, in the unit of `coordinate`.
+    velocity_band
+        The half width of the band, in the unit of `velocity`.
+    fraction_bright
+        The least radiance of a bright pixel over the band,
+        relative to the 95th percentile of those radiances.
+    num_min
+        The least number of bright pixels in a row for its median.
+    tolerance
+        How small the change of the centroids across the rows measured
+        has to be once the line is removed, in the unit of `velocity`.
+    num_iteration
+        The most times the line is measured again, after it is first
+        measured as the spectra are.
+    """
+
+    def centroids(shift: np.ndarray) -> np.ndarray:
+        """The centroid of each row, with each row shifted by some columns."""
+        return _centroids_rows(
+            radiance=_shift_rows(cube, shift),
+            velocity=velocity,
+            velocity_band=velocity_band,
+            fraction_bright=fraction_bright,
+            num_min=num_min,
+        )
+
+    centroid = centroids(np.zeros_like(coordinate))
+    finite = np.isfinite(centroid)
+    if np.count_nonzero(finite) < 2:
+        return None
+    span = float(np.ptp(coordinate[finite]))
+    if span <= 0 or span < span_min:
+        return None
+
+    # the shift is zero at the middle of the rows weighted by their
+    # radiance in the band, which keeps the mean profile where it is
+    weight = np.nansum(cube[..., in_band], axis=(0, 2))
+    middle = float(np.sum(weight * coordinate) / np.sum(weight))
+    slope_min = tolerance / span
+    slope_max = 2 * velocity_band / span
+
+    def measured(slope: float) -> float:
+        """The slope of the centroids, with the spectra shifted by a slope."""
+        centroid = centroids(slope * (coordinate - middle) / step)
+        finite = np.isfinite(centroid)
+        if np.count_nonzero(finite) < 2:
+            return np.nan
+        return _slope(coordinate[finite], centroid[finite])
+
+    slope_old = 0.0
+    measured_old = _slope(coordinate[finite], centroid[finite])
+    if abs(measured_old) < slope_min:
+        return None
+    tried = {slope_old: measured_old}
+    slope = float(np.clip(measured_old, -slope_max, slope_max))
+    for _ in range(num_iteration):
+        measured_new = measured(slope)
+        if not np.isfinite(measured_new):
+            break
+        tried[slope] = measured_new
+        if abs(measured_new) < slope_min:
+            break
+        # the centroids of a line measure a fraction of the slope removed
+        response = -(measured_new - measured_old) / (slope - slope_old)
+        if not _response_min <= response <= _response_max:
+            break
+        slope_next = float(
+            np.clip(slope + measured_new / response, -slope_max, slope_max)
+        )
+        if slope_next == slope:
+            break
+        slope_old, measured_old = slope, measured_new
+        slope = slope_next
+
+    best = min(tried, key=lambda s: abs(tried[s]))
+    if best == 0:
+        return None
+    return _shift_rows(radiance, best * (coordinate - middle) / step)
 
 
 def _shift_exposures(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
@@ -1614,8 +1733,6 @@ class SpectrographObservation(
         """
         radiance = self._radiance_aligned()
         band = float(typing.cast(float, velocity_band.to_value(u.km / u.s)))
-        change_min = float(typing.cast(float, tolerance.to_value(u.km / u.s)))
-        rows = np.arange(radiance.shape[1], dtype=float)
 
         # The tilt is measured on the band alone, with as many columns on
         # each side as the largest shift the search can make.
@@ -1624,67 +1741,23 @@ class SpectrographObservation(
             return self
         cube, velocity_cube, in_band, step = measurement
 
-        def centroids(shift: np.ndarray) -> np.ndarray:
-            """The centroid of each row, with each row shifted by some columns."""
-            return _centroids_rows(
-                radiance=_shift_rows(cube, shift),
-                velocity=velocity_cube,
-                velocity_band=band,
-                fraction_bright=fraction_bright,
-                num_min=num_min,
-            )
-
-        centroid = centroids(np.zeros_like(rows))
-        finite = np.isfinite(centroid)
-        if np.count_nonzero(finite) < 2:
+        result = _remove_line(
+            radiance=radiance,
+            cube=cube,
+            velocity=velocity_cube,
+            in_band=in_band,
+            step=step,
+            coordinate=np.arange(radiance.shape[1], dtype=float),
+            span_min=0,
+            velocity_band=band,
+            fraction_bright=fraction_bright,
+            num_min=num_min,
+            tolerance=float(typing.cast(float, tolerance.to_value(u.km / u.s))),
+            num_iteration=num_iteration,
+        )
+        if result is None:
             return self
-
-        # the shift is zero at the middle of the rows weighted by their
-        # radiance in the band, which keeps the mean profile where it is
-        weight = np.nansum(cube[..., in_band], axis=(0, 2))
-        middle = float(np.sum(weight * rows) / np.sum(weight))
-        span = max(float(np.ptp(rows[finite])), 1)
-        tolerance_row = change_min / span
-        tilt_max = 2 * band / span
-
-        def measured(tilt: float) -> float:
-            """The tilt of the centroids, with the spectra shifted by a tilt."""
-            centroid = centroids(tilt * (rows - middle) / step)
-            finite = np.isfinite(centroid)
-            if np.count_nonzero(finite) < 2:
-                return np.nan
-            return _slope(rows[finite], centroid[finite])
-
-        tilt_old = 0.0
-        measured_old = _slope(rows[finite], centroid[finite])
-        if abs(measured_old) < tolerance_row:
-            return self
-        tried = {tilt_old: measured_old}
-        tilt = float(np.clip(measured_old, -tilt_max, tilt_max))
-        for _ in range(num_iteration):
-            measured_new = measured(tilt)
-            if not np.isfinite(measured_new):
-                break
-            tried[tilt] = measured_new
-            if abs(measured_new) < tolerance_row:
-                break
-            # the centroids of a line measure a fraction of the tilt removed
-            response = -(measured_new - measured_old) / (tilt - tilt_old)
-            if not _response_min <= response <= _response_max:
-                break
-            tilt_next = float(
-                np.clip(tilt + measured_new / response, -tilt_max, tilt_max)
-            )
-            if tilt_next == tilt:
-                break
-            tilt_old, measured_old = tilt, measured_new
-            tilt = tilt_next
-
-        best = min(tried, key=lambda t: abs(tried[t]))
-        if best == 0:
-            return self
-        shift = best * (rows - middle) / step
-        return self._with_radiance(_shift_rows(radiance, shift))
+        return self._with_radiance(result)
 
     def remove_drift(
         self,
@@ -1731,7 +1804,9 @@ class SpectrographObservation(
         so that the mean profile of the line,
         whose centroid :meth:`from_level1` puts at zero, does not move;
         the straight line, and any other change of the line with time or
-        along the raster, is kept.
+        along the raster, is kept,
+        so remove the straight line afterward with :meth:`remove_trend`
+        where it is instrumental.
         As in :meth:`remove_tilt`, a centroid within a band measures as
         little as a third of a shift,
         so the drift removed is the sinusoid whose amplitude leaves none of it
@@ -1879,6 +1954,141 @@ class SpectrographObservation(
         if best == 0:
             return self
         return self._with_radiance(_shift_exposures(radiance, best * shape / step))
+
+    def remove_trend(
+        self,
+        span_min: u.Quantity = 0.5 * u.hr,
+        velocity_band: u.Quantity = 40 * u.km / u.s,
+        fraction_bright: float = 0.2,
+        num_min: int = 10,
+        tolerance: u.Quantity = 0.01 * u.km / u.s,
+        num_iteration: int = 10,
+    ) -> "SpectrographObservation":
+        """
+        Shift the spectrum of each exposure to remove a trend of the spectrum
+        with time:
+        a shift of the line, the same all along the slit,
+        which changes in proportion to the time.
+
+        Besides the periodic drift which :meth:`remove_drift` removes,
+        the line drifts steadily through a pass.
+        In the passes of the quiet Sun on the disk which last 0.7 hours or
+        more, the median shift of O V 629.7 angstroms in each exposure
+        changes by 1.4 to 6.4 kilometers per second from the start of most of
+        them to the end, and by as much as 8.4,
+        while the rotation of the Sun changes it by no more than
+        0.6 kilometers per second across their rasters.
+        Rasters which step across the Sun in opposite directions,
+        one after the other, change the same way,
+        as on 1996 April 3 and 2005 October 7,
+        so the trend goes with the time and not with the place on the Sun,
+        which shows that it is instrumental,
+        and the line also changes by 1.7 kilometers per second through the
+        five hours of the sequence of 1997 April 23,
+        which moves the slit less than 50 arcseconds.
+
+        The trend is measured and removed as :meth:`remove_tilt` measures and
+        removes a tilt, with the exposures in place of the rows of the slit,
+        and the middle of each exposure in time in place of the position
+        along the slit:
+        a straight line in time is fitted to the median centroid of the line
+        within `velocity_band` of zero in the bright pixels of each exposure,
+        and each exposure is shifted by it, zero at the middle of the
+        exposures weighted by their radiance in the band,
+        so that the mean profile of the line does not move.
+        The trend removed is the one which leaves none in the centroids of
+        the spectra once they are shifted by it,
+        found by the secant method, which stops as that of
+        :meth:`remove_tilt` does,
+        going no further than a change of twice `velocity_band` from the
+        first exposure measured to the last.
+        Any other change of the line with time, such as the periodic drift,
+        is kept, so remove that first,
+        to keep it out of the straight line.
+
+        If the exposures whose centroids are measured span less than
+        `span_min`,
+        or the mean profile has no peak within the band,
+        or fewer than two exposures have enough bright pixels,
+        or the trend measures less than `tolerance` to begin with,
+        the observation is returned as it is.
+        In the passes of the quiet Sun which last 0.05 to 0.4 hours,
+        the Sun itself scatters the median shifts of the exposures enough
+        that a straight line fitted to them is uncertain by about one
+        kilometer per second over the pass,
+        comparable to what the periodic drift can change the line by in so
+        short a time, so it would remove as much of the Sun as of the
+        instrument.
+
+        This assumes that the Sun itself has no gradient of the shift of the
+        line along the raster, once it is averaged along the slit,
+        besides that of its rotation, which is removed with the trend:
+        about 0.2 kilometers per second per 100 arcseconds from east to west,
+        near the center of the disk.
+        It does not hold near the limb:
+        in the scans of the polar coronal holes of 1996, the line mostly goes
+        to the blue, by as much as 12 kilometers per second,
+        as the slit steps out toward the limb, and to the red as it steps in,
+        as the shift of a transition-region line changes with the distance
+        from the center of the disk.
+
+        The radiance of each column is shared between the two columns it
+        overlaps once shifted, which keeps the total radiance of each
+        exposure but adds as much as a quarter of a column squared to the
+        variance of a line, and a column next to one with no data has no data
+        once shifted.
+        The trend removed is not recorded,
+        and the spectra of the exposures no longer lie where the wavelengths
+        of the files, plus :attr:`shift_wavelength`, put them.
+
+        Parameters
+        ----------
+        span_min
+            The least time from the middle of the first exposure whose
+            centroid is measured to the middle of the last.
+        velocity_band
+            The half width of the band around zero velocity
+            over which the centroid of the line is found.
+        fraction_bright
+            The least radiance of a bright pixel over the band,
+            relative to the 95th percentile of those radiances.
+        num_min
+            The least number of bright pixels in an exposure for its median.
+        tolerance
+            How small the change of the centroids from the first exposure
+            measured to the last has to be once the trend is removed.
+        num_iteration
+            The most times the trend is measured again, after it is first
+            measured as the spectra are.
+        """
+        radiance = self._radiance_aligned()
+        band = float(typing.cast(float, velocity_band.to_value(u.km / u.s)))
+
+        # The trend is measured on the band alone, with as many columns on
+        # each side as the largest shift the search can make.
+        measurement = self._band(radiance, band)
+        if measurement is None:
+            return self
+        cube, velocity_cube, in_band, step = measurement
+
+        # the exposures take the place of the rows of the slit
+        result = _remove_line(
+            radiance=np.swapaxes(radiance, 0, 1),
+            cube=np.swapaxes(cube, 0, 1),
+            velocity=velocity_cube,
+            in_band=in_band,
+            step=step,
+            coordinate=self._hours(),
+            span_min=float(typing.cast(float, span_min.to_value(u.hr))),
+            velocity_band=band,
+            fraction_bright=fraction_bright,
+            num_min=num_min,
+            tolerance=float(typing.cast(float, tolerance.to_value(u.km / u.s))),
+            num_iteration=num_iteration,
+        )
+        if result is None:
+            return self
+        return self._with_radiance(np.swapaxes(result, 0, 1))
 
     def show(
         self,

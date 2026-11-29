@@ -955,7 +955,39 @@ class TestSpectrographObservation:
         assert 0.3 < hours[~0] < 0.4
 
     @staticmethod
+    def _spread(
+        path: pathlib.Path,
+        hours: float,
+    ) -> tuple[soho.sumer.SpectrographObservation, np.ndarray]:
+        """
+        The test observation with its exposures spread evenly over some
+        hours, and the velocity of the middle of each column.
+        """
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path,
+            wavelength=_wavelength,
+            order=2,
+        ).trim_slit()
+        axis_x = result.axis_detector_x
+        time = result.inputs.time
+        num = time.shape[axis_x]
+        vertices = time.ndarray[0] + np.linspace(0, hours, num) * u.hr
+        time = na.ScalarArray(vertices, axes=axis_x)
+        result = dataclasses.replace(
+            result,
+            inputs=dataclasses.replace(result.inputs, time=time),
+        )
+        edges = result.inputs.wavelength.ndarray_aligned((result.axis_wavelength,))
+        middles = (edges[1:] + edges[:-1]) / 2
+        velocity = middles.to_value(
+            u.km / u.s,
+            equivalencies=u.doppler_optical(_wavelength),
+        )
+        return result, velocity
+
+    @classmethod
     def _drifted(
+        cls,
         path: pathlib.Path,
     ) -> tuple[
         soho.sumer.SpectrographObservation,
@@ -967,30 +999,10 @@ class TestSpectrographObservation:
         the same with a drift of half a column, about 5 km/s, put in as a
         sinusoid of two hours, and the velocity of the middle of each column.
         """
-        result = soho.sumer.SpectrographObservation.from_level1(
-            path=path,
-            wavelength=_wavelength,
-            order=2,
-        ).trim_slit()
-        axis_x = result.axis_detector_x
-        time = result.inputs.time
-        num = time.shape[axis_x]
-        vertices = time.ndarray[0] + np.linspace(0, 6, num) * u.hr
-        time = na.ScalarArray(vertices, axes=axis_x)
-        result = dataclasses.replace(
-            result,
-            inputs=dataclasses.replace(result.inputs, time=time),
-        )
+        result, velocity = cls._spread(path, 6)
         drift = 0.5 * np.sin(2 * np.pi * result._hours() / 2 + 0.3)
         radiance = _shift_exposures(result._radiance_aligned(), drift)
-        drifted = result._with_radiance(radiance)
-        edges = result.inputs.wavelength.ndarray_aligned((result.axis_wavelength,))
-        middles = (edges[1:] + edges[:-1]) / 2
-        velocity = middles.to_value(
-            u.km / u.s,
-            equivalencies=u.doppler_optical(_wavelength),
-        )
-        return result, drifted, velocity
+        return result, result._with_radiance(radiance), velocity
 
     @staticmethod
     def _centroids_drift(
@@ -1135,6 +1147,159 @@ class TestSpectrographObservation:
         removed = drifted.remove_drift()
         assert len(calls) == 2
         assert (removed is drifted) == same
+
+    @classmethod
+    def _trended(
+        cls,
+        path: pathlib.Path,
+    ) -> tuple[
+        soho.sumer.SpectrographObservation,
+        soho.sumer.SpectrographObservation,
+        np.ndarray,
+    ]:
+        """
+        The test observation with its exposures spread over an hour,
+        the same with a trend of two columns, about 20 km/s, put in from the
+        first exposure to the last, and the velocity of the middle of each
+        column.
+        """
+        result, velocity = cls._spread(path, 1)
+        hours = result._hours()
+        trend = 2 * (hours - hours.mean()) / np.ptp(hours)
+        radiance = _shift_exposures(result._radiance_aligned(), trend)
+        return result, result._with_radiance(radiance), velocity
+
+    @classmethod
+    def _change_trend(
+        cls,
+        observation: soho.sumer.SpectrographObservation,
+        velocity: np.ndarray,
+    ) -> float:
+        """The change of the centroid from the first exposure to the last, km/s."""
+        centroid = cls._centroids_drift(observation, velocity)
+        hours = observation._hours()
+        finite = np.isfinite(centroid)
+        return _slope(hours[finite], centroid[finite]) * float(np.ptp(hours))
+
+    def test_remove_trend(self, path_test: pathlib.Path):
+        """A trend put into the spectra is taken out, and the zero stays."""
+        result, trended, velocity = self._trended(path_test)
+        # the band leaves out the wings of the line, so the trend measures
+        # much less than it is
+        change = self._change_trend(trended, velocity)
+        change = change - self._change_trend(result, velocity)
+        assert abs(change) > 3
+        removed = trended.remove_trend()
+        assert abs(self._change_trend(removed, velocity)) < 0.05
+        assert abs(self._zero(removed) - self._zero(trended)) < 0.05 * u.km / u.s
+        assert removed.inputs is trended.inputs
+        # all of the trend put in is taken out, not only what the band
+        # measures, but for a constant, since each keeps the zero of its own
+        # mean profile, and the trend put in is zero at the middle of the hour
+        # rather than at the middle of the exposures weighted by radiance
+        expected = self._centroids_drift(result.remove_trend(), velocity)
+        difference = self._centroids_drift(removed, velocity) - expected
+        difference = difference - np.nanmedian(difference)
+        assert np.sqrt(np.nanmean(np.square(difference))) < 0.5
+
+    def test_remove_trend_short(self, path_test: pathlib.Path):
+        """Exposures which span less than `span_min` are left alone."""
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path_test,
+            wavelength=_wavelength,
+            order=2,
+        )
+        # the 76 exposures of the pass take about 22 minutes
+        assert result.remove_trend() is result
+        assert result.remove_trend(span_min=0.3 * u.hr) is not result
+
+    def test_remove_trend_tolerance(self, path_test: pathlib.Path):
+        """A trend within the tolerance to begin with is left alone."""
+        result, trended, velocity = self._trended(path_test)
+        assert trended.remove_trend(tolerance=1000 * u.km / u.s) is trended
+
+    def test_remove_trend_no_line(self, path_test: pathlib.Path):
+        """A line far from zero velocity makes no peak in the band."""
+        result, trended, velocity = self._trended(path_test)
+        radiance = trended._radiance_aligned()
+        away = np.full(radiance.shape[0], -12.0)
+        moved = trended._with_radiance(_shift_exposures(radiance, away))
+        assert moved.remove_trend() is moved
+
+    @pytest.mark.parametrize("case", ["no column", "no data"])
+    def test_remove_trend_nothing(self, path_test: pathlib.Path, case: str):
+        """With no column in the band, or no data, nothing is shifted."""
+        result, trended, velocity = self._trended(path_test)
+        if case == "no column":
+            assert trended.remove_trend(velocity_band=1e-6 * u.km / u.s) is trended
+        else:
+            radiance = np.full_like(trended._radiance_aligned(), np.nan)
+            empty = trended._with_radiance(radiance)
+            assert empty.remove_trend() is empty
+
+    def test_remove_trend_none(self, path_test: pathlib.Path):
+        """With too few bright pixels in every exposure, nothing is shifted."""
+        result, trended, velocity = self._trended(path_test)
+        assert trended.remove_trend(num_min=10_000) is trended
+
+    @pytest.mark.parametrize("seed", [13, 20, 23])
+    def test_remove_trend_noise(self, path_test: pathlib.Path, seed: int):
+        """Without a line in the band, the shift stays within its limit."""
+        result, trended, velocity = self._trended(path_test)
+        radiance = trended._radiance_aligned()
+        rng = np.random.default_rng(seed)
+        noise = np.abs(1 + 0.3 * rng.standard_normal(radiance.shape))
+        noise = np.where(np.isfinite(radiance), noise, np.nan)
+        noisy = trended._with_radiance(noise)
+        removed = noisy.remove_trend()._radiance_aligned()
+        # a change of twice the band, 80 km/s, from the first exposure to the
+        # last moves either end by less than four columns
+        lost = np.mean(np.isnan(removed)) - np.mean(np.isnan(noise))
+        assert lost < 4 / radiance.shape[~0]
+
+    @pytest.mark.parametrize(
+        argnames="slopes,same",
+        argvalues=[
+            # the centroids can no longer be measured once shifted
+            ([1, np.nan], True),
+            # the centroids do not respond to the shift
+            ([1, 1], True),
+            # the step goes beyond the largest trend
+            ([100, 90], False),
+        ],
+    )
+    def test_remove_trend_stops(
+        self,
+        path_test: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        slopes: list[float],
+        same: bool,
+    ):
+        """
+        The search for the trend stops where it can go no further.
+
+        It then removes the trend which measured least of those tried,
+        which may be none.
+        """
+        result, trended, velocity = self._trended(path_test)
+        hours = trended._hours()
+        calls = []
+
+        def centroids_rows(
+            radiance: np.ndarray,
+            velocity: np.ndarray,
+            velocity_band: float,
+            fraction_bright: float,
+            num_min: int,
+        ) -> np.ndarray:
+            """Centroids with the next of the given trends, in km/s per hour."""
+            calls.append(radiance.shape)
+            return slopes[len(calls) - 1] * hours
+
+        monkeypatch.setattr(soho.sumer._spectrograph, "_centroids_rows", centroids_rows)
+        removed = trended.remove_trend()
+        assert len(calls) == 2
+        assert (removed is trended) == same
 
     def test_show_still(self, path_test: pathlib.Path):
         result = soho.sumer.SpectrographObservation.from_level1(
