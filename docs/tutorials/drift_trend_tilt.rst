@@ -1,5 +1,5 @@
-Removing the drift, trend, and tilt
-===================================
+Removing SUMER's drift, trend, and tilt
+=======================================
 
 The wavelength scale of SUMER moves during an observation,
 by a few kilometers per second in Doppler velocity,
@@ -34,7 +34,9 @@ and leave out the rows of the detector beyond the ends of the slit with
 .. jupyter-execute::
 
     import numpy as np
+    import matplotlib.colors
     import matplotlib.pyplot as plt
+    import IPython.display
     import astropy.units as u
     import astropy.visualization
     import named_arrays as na
@@ -157,6 +159,42 @@ so the mean Doppler velocity of the raster does not change.
         nrows=2,
         ncols=2,
     )
+
+The changes are easier to see by flipping from one Dopplergram to the next,
+in a movie made with :func:`named_arrays.plt.pcolormovie`.
+
+.. jupyter-execute::
+
+    limit = 10 * u.km / u.s
+
+    fig, ax = plt.subplots(figsize=(5.5, 6.2), constrained_layout=True)
+    ax.set_aspect("equal")
+    ax.set_facecolor("lightgray")
+    ax.set_xlabel("solar $x$ (arcsec)")
+    ax.set_ylabel("solar $y$ (arcsec)")
+    fig.colorbar(
+        plt.cm.ScalarMappable(
+            norm=matplotlib.colors.Normalize(-limit.value, +limit.value),
+            cmap="RdBu_r",
+        ),
+        ax=ax,
+        location="top",
+        label="Doppler velocity (km/s)",
+    )
+    movie = na.plt.pcolormovie(
+        na.ScalarArray(np.array(list(dopplergrams)), axes="step"),
+        obs.inputs.position.x,
+        obs.inputs.position.y,
+        C=na.stack(list(dopplergrams.values()), axis="step"),
+        axis_time="step",
+        ax=ax,
+        cmap="RdBu_r",
+        vmin=-limit,
+        vmax=+limit,
+        kwargs_animation=dict(interval=1000),
+    )
+    plt.close(fig)
+    IPython.display.HTML(movie.to_jshtml(default_mode="loop"))
 
 The Sun itself scatters the Doppler velocity by several kilometers per
 second from one pixel to the next,
