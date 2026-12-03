@@ -14,7 +14,9 @@ import soho
 import named_arrays as na
 from soho.sumer._spectrograph import _window, _extent, _vertices
 from soho.sumer._spectrograph import _centroid, _unit_radiance
-from soho.sumer._spectrograph import _shift_rows, _centroids_rows, _slope
+from soho.sumer._spectrograph import _shift_rows, _centroids_rows
+from soho.sumer._spectrograph import _centroids_pixels, _centroids_blocks
+from soho.sumer._spectrograph import _runs, _middles, _slope_plane, _num_block
 from soho.sumer._spectrograph import _fill_dead_columns
 from soho.sumer._spectrograph import _shift_exposures, _centroids_exposures
 from soho.sumer._spectrograph import _sinusoid, _sinusoid_coefficients
@@ -407,6 +409,74 @@ def test_centroids_rows():
     assert np.all(np.isnan(none))
 
 
+def test_centroids_pixels():
+    """
+    The centroid of each bright pixel, and none in the faint pixels or in
+    those without data over the whole band.
+    """
+    step = 10
+    radiance = _lines(np.array([0, 0.5, -1]), num_exposure=4)
+    velocity = step * (np.arange(radiance.shape[~0]) - radiance.shape[~0] // 2)
+    radiance[0, 1] = 0.01 * radiance[0, 1]
+    radiance[1, 2, 20] = np.nan
+    result = _centroids_pixels(
+        radiance=radiance,
+        velocity=velocity,
+        velocity_band=100,
+        fraction_bright=0.2,
+    )
+    assert result.shape == radiance.shape[:2]
+    assert np.isnan(result[0, 1])
+    assert np.isnan(result[1, 2])
+    measured = np.isfinite(result)
+    assert np.count_nonzero(measured) == result.size - 2
+    expected = np.broadcast_to(step * np.array([0, 0.5, -1]), result.shape)
+    assert np.allclose(result[measured], expected[measured], atol=0.01)
+    none = _centroids_pixels(np.full_like(radiance, np.nan), velocity, 100, 0.2)
+    assert np.all(np.isnan(none))
+
+
+def test_runs():
+    """Runs of nearly equal length, some empty if there are too few elements."""
+    assert [run.tolist() for run in _runs(5, 2)] == [[0, 1, 2], [3, 4]]
+    assert [run.size for run in _runs(2, 3)] == [1, 1, 0]
+
+
+def test_middles():
+    """The mean coordinate of each run, and none for an empty run."""
+    result = _middles(np.array([0, 1, 2, 10.0]), 2)
+    assert np.allclose(result, [0.5, 6])
+    assert np.isnan(_middles(np.array([1.0]), 2)[1])
+
+
+def test_centroids_blocks():
+    """
+    The median centroid of the bright pixels of each block of exposures and
+    rows, and none in a block with too few.
+    """
+    step = 10
+    centers = np.array([0, 0.5, -1, 0.2])
+    shifts = np.array([0, 0.25, 0.5, 0.75])
+    radiance = _lines(np.repeat(centers, 3), num_exposure=8)
+    radiance = _shift_exposures(radiance, np.repeat(shifts, 2))
+    velocity = step * (np.arange(radiance.shape[~0]) - radiance.shape[~0] // 2)
+    radiance[6:, 9:] = np.nan
+    # a band wide enough that it cuts off none of the line
+    result = _centroids_blocks(
+        radiance=radiance,
+        velocity=velocity,
+        velocity_band=150,
+        fraction_bright=0.2,
+        num_min=5,
+        num_block=4,
+    )
+    expected = step * (centers[np.newaxis, :] - shifts[:, np.newaxis])
+    assert np.isnan(result[3, 3])
+    measured = np.isfinite(result)
+    assert np.count_nonzero(measured) == result.size - 1
+    assert np.allclose(result[measured], expected[measured], atol=0.01)
+
+
 def test_fill_dead_columns():
     """
     A column with no data in any pixel is filled between its neighbours.
@@ -426,13 +496,30 @@ def test_fill_dead_columns():
     assert np.all(np.isnan(_fill_dead_columns(np.full((2, 2, 3), np.nan))))
 
 
-def test_slope():
-    """A straight line through points, with one far from it left out."""
-    x = np.arange(20, dtype=float)
-    y = 0.5 * x + 3
-    y[7] = 100
-    assert np.isclose(_slope(x, y), 0.5)
-    assert np.isclose(_slope(x[:2], y[:2]), 0.5)
+def test_slope_plane():
+    """
+    The slope along each coordinate of a plane through points,
+    with one far from it left out, and those without values.
+    """
+    x, y = np.meshgrid(np.arange(8.0), np.arange(6.0), indexing="ij")
+    x = x.ravel()
+    y = y.ravel()
+    z = 0.5 * x - 2 * y + 3
+    z[7] = 100
+    z[11] = np.nan
+    assert np.isclose(_slope_plane(x, y, z), 0.5)
+    assert np.isclose(_slope_plane(y, x, z), -2)
+
+
+def test_slope_plane_line():
+    """
+    The slope of a straight line where the points lie at one value of the
+    other coordinate, and none where they lie at one value of the coordinate.
+    """
+    x = np.arange(5.0)
+    assert np.isclose(_slope_plane(x, np.zeros_like(x), 2 * x + 1), 2)
+    assert np.isclose(_slope_plane(x[:2], np.zeros(2), 2 * x[:2] + 1), 2)
+    assert np.isnan(_slope_plane(np.ones(4), x[:4], x[:4]))
 
 
 @pytest.mark.parametrize("shift", [0, 0.3, -1.5])
@@ -807,6 +894,40 @@ class TestSpectrographObservation:
             num_min=10,
         )
 
+    @staticmethod
+    def _change_plane(
+        observation: soho.sumer.SpectrographObservation,
+        velocity: np.ndarray,
+        along_slit: bool,
+    ) -> float:
+        """
+        The change of the plane through the median centroids within 40 km/s
+        of the blocks, as the methods measure it, from one end of the slit to
+        the other, or from the first exposure to the last, km/s.
+        """
+        radiance = _fill_dead_columns(observation._radiance_aligned())
+        hours = observation._hours()
+        rows = np.arange(radiance.shape[1], dtype=float)
+        coordinate, other = rows, hours
+        if not along_slit:
+            radiance = np.swapaxes(radiance, 0, 1)
+            coordinate, other = hours, rows
+        centroid = _centroids_blocks(
+            radiance=radiance,
+            velocity=velocity,
+            velocity_band=40,
+            fraction_bright=0.2,
+            num_min=10,
+            num_block=_num_block,
+        )
+        middles_other, middles = np.meshgrid(
+            _middles(other, _num_block),
+            _middles(coordinate, _num_block),
+            indexing="ij",
+        )
+        slope = _slope_plane(middles.ravel(), middles_other.ravel(), centroid.ravel())
+        return slope * float(np.ptp(coordinate))
+
     @classmethod
     def _change(
         cls,
@@ -814,10 +935,7 @@ class TestSpectrographObservation:
         velocity: np.ndarray,
     ) -> float:
         """The change of the centroid from one end of the slit to the other, km/s."""
-        centroid = cls._centroids(observation, velocity)
-        rows = np.arange(centroid.size, dtype=float)
-        finite = np.isfinite(centroid)
-        return _slope(rows[finite], centroid[finite]) * (rows.size - 1)
+        return cls._change_plane(observation, velocity, along_slit=True)
 
     @staticmethod
     def _zero(observation: soho.sumer.SpectrographObservation) -> u.Quantity:
@@ -930,19 +1048,25 @@ class TestSpectrographObservation:
         result, tilted, velocity = self._tilted(path_test)
         calls = []
 
-        def centroids_rows(
+        def centroids_blocks(
             radiance: np.ndarray,
             velocity: np.ndarray,
             velocity_band: float,
             fraction_bright: float,
             num_min: int,
+            num_block: int,
         ) -> np.ndarray:
             """Centroids with the next of the given tilts, in km/s per row."""
-            rows = np.arange(radiance.shape[1], dtype=float)
+            rows = _middles(np.arange(radiance.shape[1], dtype=float), num_block)
             calls.append(radiance.shape)
-            return slopes[len(calls) - 1] * rows
+            middles = np.broadcast_to(rows, (num_block, num_block))
+            return slopes[len(calls) - 1] * middles
 
-        monkeypatch.setattr(soho.sumer._spectrograph, "_centroids_rows", centroids_rows)
+        monkeypatch.setattr(
+            soho.sumer._spectrograph,
+            "_centroids_blocks",
+            centroids_blocks,
+        )
         removed = tilted.remove_tilt()
         assert len(calls) == 2
         assert (removed is tilted) == same
@@ -1192,10 +1316,7 @@ class TestSpectrographObservation:
         velocity: np.ndarray,
     ) -> float:
         """The change of the centroid from the first exposure to the last, km/s."""
-        centroid = cls._centroids_drift(observation, velocity)
-        hours = observation._hours()
-        finite = np.isfinite(centroid)
-        return _slope(hours[finite], centroid[finite]) * float(np.ptp(hours))
+        return cls._change_plane(observation, velocity, along_slit=False)
 
     def test_remove_trend(self, path_test: pathlib.Path):
         """A trend put into the spectra is taken out, and the zero stays."""
@@ -1301,18 +1422,26 @@ class TestSpectrographObservation:
         hours = trended._hours()
         calls = []
 
-        def centroids_rows(
+        def centroids_blocks(
             radiance: np.ndarray,
             velocity: np.ndarray,
             velocity_band: float,
             fraction_bright: float,
             num_min: int,
+            num_block: int,
         ) -> np.ndarray:
             """Centroids with the next of the given trends, in km/s per hour."""
             calls.append(radiance.shape)
-            return slopes[len(calls) - 1] * hours
+            middles = np.broadcast_to(
+                _middles(hours, num_block), (num_block, num_block)
+            )
+            return slopes[len(calls) - 1] * middles
 
-        monkeypatch.setattr(soho.sumer._spectrograph, "_centroids_rows", centroids_rows)
+        monkeypatch.setattr(
+            soho.sumer._spectrograph,
+            "_centroids_blocks",
+            centroids_blocks,
+        )
         removed = trended.remove_trend()
         assert len(calls) == 2
         assert (removed is trended) == same

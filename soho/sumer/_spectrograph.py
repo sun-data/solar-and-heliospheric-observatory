@@ -128,6 +128,21 @@ The least number of exposures whose centroids
 one more than the straight line and the sinusoid it fits.
 """
 
+_num_block = 8
+"""
+The number of runs of exposures, and of rows of the slit, into which
+:meth:`SpectrographObservation.remove_tilt` and
+:meth:`SpectrographObservation.remove_trend` divide the spectra,
+fitting a plane to the median centroid of each block.
+
+In the 24 passes of the quiet Sun, coronal holes and filaments on the disk
+which last half an hour or more, the trend measured on one half of the slit
+agrees with the trend measured on the other about equally well for 5 to 10
+runs, and worse for 12 or more,
+and the tilt measured on one half of the pass agrees best with the tilt
+measured on the other for 8.
+"""
+
 _unit_radiance = u.W / (u.sr * u.m**2 * u.AA)
 """The unit of the level-1 radiances, which the files call ``W/sr/m^2/Angstroem``."""
 
@@ -631,17 +646,15 @@ def _fill_dead_columns(radiance: np.ndarray) -> np.ndarray:
     return result
 
 
-def _centroids_rows(
+def _centroids_pixels(
     radiance: np.ndarray,
     velocity: np.ndarray,
     velocity_band: float,
     fraction_bright: float,
-    num_min: int,
 ) -> np.ndarray:
     """
-    For each row of the slit, the median over its bright pixels of the
-    centroid of the line within `velocity_band` of zero velocity,
-    or not a number (NaN) for a row with fewer than `num_min` bright pixels.
+    The centroid of the line within `velocity_band` of zero velocity in each
+    bright pixel, or not a number (NaN) in the other pixels.
 
     A pixel is used only if every column of the band has data,
     and it is bright if its radiance over the band is more than
@@ -658,49 +671,170 @@ def _centroids_rows(
     fraction_bright
         The least radiance of a bright pixel over the band,
         relative to the 95th percentile of those radiances.
-    num_min
-        The least number of bright pixels in a row for its median.
     """
     band = np.abs(velocity) <= velocity_band
     inside = radiance[..., band]
     observed = np.all(np.isfinite(inside), axis=~0)
-    result = np.full(radiance.shape[1], np.nan)
+    result = np.full(radiance.shape[:~0], np.nan)
     if not np.any(observed):
         return result
     filled = np.where(observed[..., np.newaxis], inside, 0)
     total = filled.sum(axis=~0)
     threshold = fraction_bright * np.percentile(total[observed], 95)
     bright = observed & (total > threshold) & (total > 0)
-    centroid = np.divide(
-        (filled * velocity[band]).sum(axis=~0),
-        total,
-        out=np.zeros_like(total),
-        where=bright,
-    )
-    count = bright.sum(axis=0)
-    for j in np.flatnonzero(count >= num_min):
+    np.divide((filled * velocity[band]).sum(axis=~0), total, out=result, where=bright)
+    return result
+
+
+def _centroids_rows(
+    radiance: np.ndarray,
+    velocity: np.ndarray,
+    velocity_band: float,
+    fraction_bright: float,
+    num_min: int,
+) -> np.ndarray:
+    """
+    For each row of the slit, the median over its bright pixels of the
+    centroid of the line within `velocity_band` of zero velocity,
+    as :func:`_centroids_pixels` finds it in each,
+    or not a number (NaN) for a row with fewer than `num_min` bright pixels.
+
+    Parameters
+    ----------
+    radiance
+        The radiances, along the exposures, the slit, and wavelength.
+    velocity
+        The Doppler velocity of the middle of each column.
+    velocity_band
+        The half width of the band, in the unit of `velocity`.
+    fraction_bright
+        The least radiance of a bright pixel over the band,
+        relative to the 95th percentile of those radiances.
+    num_min
+        The least number of bright pixels in a row for its median.
+    """
+    centroid = _centroids_pixels(radiance, velocity, velocity_band, fraction_bright)
+    bright = np.isfinite(centroid)
+    result = np.full(radiance.shape[1], np.nan)
+    for j in np.flatnonzero(bright.sum(axis=0) >= num_min):
         result[j] = np.median(centroid[bright[:, j], j])
     return result
 
 
-def _slope(x: np.ndarray, y: np.ndarray) -> float:
+def _runs(num: int, num_run: int) -> list[np.ndarray]:
     """
-    The slope of a straight line fitted to some points, fitted again without
-    the points more than four robust standard deviations from it.
+    The indices of some elements, divided into runs of nearly equal length,
+    some of which are empty if there are fewer elements than runs.
 
     Parameters
     ----------
-    x
-        The abscissas of the points.
-    y
-        The ordinates of the points.
+    num
+        The number of elements.
+    num_run
+        The number of runs.
     """
-    coefficients = np.polynomial.polynomial.polyfit(x, y, deg=1)
-    residual = y - np.polynomial.polynomial.polyval(x, coefficients)
+    return np.array_split(np.arange(num), num_run)
+
+
+def _middles(coordinate: np.ndarray, num_run: int) -> np.ndarray:
+    """
+    The mean coordinate of each run of elements, as :func:`_runs` divides
+    them, or not a number (NaN) for an empty run.
+
+    Parameters
+    ----------
+    coordinate
+        The coordinate of each element.
+    num_run
+        The number of runs.
+    """
+    result = np.full(num_run, np.nan)
+    for i, run in enumerate(_runs(coordinate.size, num_run)):
+        if run.size:
+            result[i] = np.mean(coordinate[run])
+    return result
+
+
+def _centroids_blocks(
+    radiance: np.ndarray,
+    velocity: np.ndarray,
+    velocity_band: float,
+    fraction_bright: float,
+    num_min: int,
+    num_block: int,
+) -> np.ndarray:
+    """
+    For each block of the spectra, the median over its bright pixels of the
+    centroid of the line within `velocity_band` of zero velocity,
+    as :func:`_centroids_pixels` finds it in each,
+    or not a number (NaN) for a block with fewer than `num_min` bright pixels.
+
+    The spectra are divided into `num_block` runs along each of their first
+    two axes, as :func:`_runs` divides them,
+    and the result is along the runs of each.
+
+    Parameters
+    ----------
+    radiance
+        The radiances, along two axes, such as the exposures and the slit,
+        and wavelength.
+    velocity
+        The Doppler velocity of the middle of each column.
+    velocity_band
+        The half width of the band, in the unit of `velocity`.
+    fraction_bright
+        The least radiance of a bright pixel over the band,
+        relative to the 95th percentile of those radiances.
+    num_min
+        The least number of bright pixels in a block for its median.
+    num_block
+        The number of runs along each axis.
+    """
+    centroid = _centroids_pixels(radiance, velocity, velocity_band, fraction_bright)
+    result = np.full((num_block, num_block), np.nan)
+    for i, run_i in enumerate(_runs(centroid.shape[0], num_block)):
+        for j, run_j in enumerate(_runs(centroid.shape[1], num_block)):
+            block = centroid[run_i][:, run_j]
+            block = block[np.isfinite(block)]
+            if block.size >= num_min:
+                result[i, j] = np.median(block)
+    return result
+
+
+def _slope_plane(
+    coordinate: np.ndarray,
+    other: np.ndarray,
+    value: np.ndarray,
+) -> float:
+    """
+    The slope along a coordinate of a plane in it and another coordinate,
+    fitted to some points by least squares,
+    and fitted again without the points more than four robust standard
+    deviations from it,
+    or not a number (NaN) if the points with values lie at fewer than two
+    values of the coordinate.
+
+    Parameters
+    ----------
+    coordinate
+        The coordinate of each point.
+    other
+        The other coordinate of each point.
+    value
+        The value of each point, or NaN for a point with none.
+    """
+    finite = np.isfinite(value)
+    coordinate = coordinate[finite]
+    value = value[finite]
+    if np.unique(coordinate).size < 2:
+        return np.nan
+    design = np.stack([np.ones_like(coordinate), coordinate, other[finite]], axis=~0)
+    coefficients, *_ = np.linalg.lstsq(design, value, rcond=None)
+    residual = value - design @ coefficients
     scatter = 1.4826 * np.median(np.abs(residual))
     kept = np.abs(residual) <= 4 * scatter
-    if scatter > 0 and np.count_nonzero(kept) >= 2:
-        coefficients = np.polynomial.polynomial.polyfit(x[kept], y[kept], deg=1)
+    if scatter > 0 and np.unique(coordinate[kept]).size >= 2:
+        coefficients, *_ = np.linalg.lstsq(design[kept], value[kept], rcond=None)
     return float(coefficients[1])
 
 
@@ -711,6 +845,7 @@ def _remove_line(
     in_band: np.ndarray,
     step: float,
     coordinate: np.ndarray,
+    other: np.ndarray,
     span_min: float,
     velocity_band: float,
     fraction_bright: float,
@@ -739,6 +874,8 @@ def _remove_line(
         The velocity from one column to the next.
     coordinate
         The coordinate of each row.
+    other
+        The coordinate of each exposure, in which the plane is also fitted.
     span_min
         The least span of the coordinates of the rows whose centroids are
         measured, in the unit of `coordinate`.
@@ -748,7 +885,7 @@ def _remove_line(
         The least radiance of a bright pixel over the band,
         relative to the 95th percentile of those radiances.
     num_min
-        The least number of bright pixels in a row for its median.
+        The least number of bright pixels in a block for its median.
     tolerance
         How small the change of the centroids across the rows measured
         has to be once the line is removed, in the unit of `velocity`.
@@ -756,22 +893,37 @@ def _remove_line(
         The most times the line is measured again, after it is first
         measured as the spectra are.
     """
+    runs = _runs(coordinate.size, _num_block)
+    # the coordinates of the middle of each block, along the runs of
+    # exposures and the runs of rows
+    middles_other, middles = np.meshgrid(
+        _middles(other, _num_block),
+        _middles(coordinate, _num_block),
+        indexing="ij",
+    )
 
     def centroids(shift: np.ndarray) -> np.ndarray:
-        """The centroid of each row, with each row shifted by some columns."""
-        return _centroids_rows(
+        """The centroid of each block, with each row shifted by some columns."""
+        return _centroids_blocks(
             radiance=_shift_rows(cube, shift),
             velocity=velocity,
             velocity_band=velocity_band,
             fraction_bright=fraction_bright,
             num_min=num_min,
+            num_block=_num_block,
         )
 
+    def slope_of(centroid: np.ndarray) -> float:
+        """The slope along the rows of the plane through the centroids of the blocks."""
+        return _slope_plane(middles.ravel(), middles_other.ravel(), centroid.ravel())
+
     centroid = centroids(np.zeros_like(coordinate))
-    finite = np.isfinite(centroid)
-    if np.count_nonzero(finite) < 2:
+    measured_runs = [
+        run for j, run in enumerate(runs) if np.any(np.isfinite(centroid[:, j]))
+    ]
+    if len(measured_runs) < 2:
         return None
-    span = float(np.ptp(coordinate[finite]))
+    span = float(np.ptp(coordinate[np.concatenate(measured_runs)]))
     if span <= 0 or span < span_min:
         return None
 
@@ -784,15 +936,11 @@ def _remove_line(
 
     def measured(slope: float) -> float:
         """The slope of the centroids, with the spectra shifted by a slope."""
-        centroid = centroids(slope * (coordinate - middle) / step)
-        finite = np.isfinite(centroid)
-        if np.count_nonzero(finite) < 2:
-            return np.nan
-        return _slope(coordinate[finite], centroid[finite])
+        return slope_of(centroids(slope * (coordinate - middle) / step))
 
     slope_old = 0.0
-    measured_old = _slope(coordinate[finite], centroid[finite])
-    if abs(measured_old) < slope_min:
+    measured_old = slope_of(centroid)
+    if not np.isfinite(measured_old) or abs(measured_old) < slope_min:
         return None
     tried = {slope_old: measured_old}
     slope = float(np.clip(measured_old, -slope_max, slope_max))
@@ -1676,11 +1824,20 @@ class SpectrographObservation(
         The tilt is measured from the line itself,
         which has to lie within `velocity_band` of zero velocity,
         as :meth:`from_level1` puts it by default.
-        In each row, the centroid of the line within `velocity_band` of zero
-        is found in each bright pixel,
-        and a straight line is fitted along the slit to the medians of the
-        rows.
-        Each row is then shifted by the straight line,
+        The centroid of the line within `velocity_band` of zero is found in
+        each bright pixel,
+        the pixels are divided into eight runs of exposures by eight runs of
+        rows of the slit,
+        and a plane in time and position along the slit is fitted by least
+        squares to the median centroid of each block,
+        and fitted again without the blocks more than four robust standard
+        deviations from it.
+        The tilt is the slope of the plane along the slit.
+        A bright feature of the Sun holds many of the bright pixels of the
+        rows it crosses, and so pulls their medians,
+        but it pulls the medians of few blocks,
+        and the plane is fitted to blocks from all over the raster.
+        Each row is then shifted by the tilt, a straight line,
         which is zero at the middle of the rows weighted by their radiance
         in the band, so that the mean profile of the line,
         whose centroid :meth:`from_level1` puts at zero, does not move.
@@ -1699,7 +1856,8 @@ class SpectrographObservation(
         are filled by interpolation for the measurement only.
 
         If the mean profile has no peak within the band,
-        or no two rows have enough bright pixels,
+        or the blocks with enough bright pixels lie in fewer than two runs of
+        rows,
         or the tilt measures less than `tolerance` to begin with,
         the observation is returned as it is.
 
@@ -1739,7 +1897,7 @@ class SpectrographObservation(
             The least radiance of a bright pixel over the band,
             relative to the 95th percentile of those radiances.
         num_min
-            The least number of bright pixels in a row for its median.
+            The least number of bright pixels in a block for its median.
         tolerance
             How small the change of the centroids from one end of the rows
             measured to the other has to be once the tilt is removed.
@@ -1764,6 +1922,7 @@ class SpectrographObservation(
             in_band=in_band,
             step=step,
             coordinate=np.arange(radiance.shape[1], dtype=float),
+            other=self._hours(),
             span_min=0,
             velocity_band=band,
             fraction_bright=fraction_bright,
@@ -1992,10 +2151,10 @@ class SpectrographObservation(
 
         Besides the periodic drift which :meth:`remove_drift` removes,
         the line drifts steadily through a pass.
-        In the passes of the quiet Sun on the disk which last 0.7 hours or
-        more, the median shift of O V 629.7 angstroms in each exposure
-        changes by 1.4 to 6.4 kilometers per second from the start of most of
-        them to the end, and by as much as 8.4,
+        In the 24 passes of the quiet Sun, coronal holes and filaments on the
+        disk which last 0.7 hours or more,
+        the shift of O V 629.7 angstroms changes by 0.8 to 7.0 kilometers per
+        second from the start to the end of 21 of them,
         while the rotation of the Sun changes it by no more than
         0.6 kilometers per second across their rasters.
         Rasters which step across the Sun in opposite directions,
@@ -2003,7 +2162,7 @@ class SpectrographObservation(
         as on 1996 April 3 and 2005 October 7,
         so the trend goes with the time and not with the place on the Sun,
         which shows that it is instrumental,
-        and the line also changes by 1.7 kilometers per second through the
+        and the line also changes by 1.9 kilometers per second through the
         five hours of the sequence of 1997 April 23,
         which moves the slit less than 50 arcseconds.
 
@@ -2011,11 +2170,20 @@ class SpectrographObservation(
         removes a tilt, with the exposures in place of the rows of the slit,
         and the middle of each exposure in time in place of the position
         along the slit:
-        a straight line in time is fitted to the median centroid of the line
-        within `velocity_band` of zero in the bright pixels of each exposure,
+        the trend is the slope in time of the plane fitted to the median
+        centroid of the line within `velocity_band` of zero in the bright
+        pixels of each block of exposures and rows,
         and each exposure is shifted by it, zero at the middle of the
         exposures weighted by their radiance in the band,
         so that the mean profile of the line does not move.
+        The median of each exposure would follow a bright feature of the Sun
+        as the slit steps across it.
+        In the 24 passes of the quiet Sun, coronal holes and filaments on the
+        disk which last half an hour or more,
+        the trends which the plane measures within the band on the two halves
+        of the slit differ by 2.3 kilometers per second rms,
+        against 2.9 for straight lines through the medians of the exposures,
+        and by 3.1 against 4.3 in the 8 of them whose slit has 41 to 54 rows.
         The trend removed is the one which leaves none in the centroids of
         the spectra once they are shifted by it,
         found by the secant method, which stops as that of
@@ -2029,7 +2197,8 @@ class SpectrographObservation(
         If the exposures whose centroids are measured span less than
         `span_min`,
         or the mean profile has no peak within the band,
-        or fewer than two exposures have enough bright pixels,
+        or the blocks with enough bright pixels lie in fewer than two runs of
+        exposures,
         or the trend measures less than `tolerance` to begin with,
         the observation is returned as it is.
         In the passes of the quiet Sun which last 0.05 to 0.4 hours,
@@ -2077,7 +2246,7 @@ class SpectrographObservation(
             The least radiance of a bright pixel over the band,
             relative to the 95th percentile of those radiances.
         num_min
-            The least number of bright pixels in an exposure for its median.
+            The least number of bright pixels in a block for its median.
         tolerance
             How small the change of the centroids from the first exposure
             measured to the last has to be once the trend is removed.
@@ -2103,6 +2272,7 @@ class SpectrographObservation(
             in_band=in_band,
             step=step,
             coordinate=self._hours(),
+            other=np.arange(radiance.shape[1], dtype=float),
             span_min=float(typing.cast(float, span_min.to_value(u.hr))),
             velocity_band=band,
             fraction_bright=fraction_bright,
