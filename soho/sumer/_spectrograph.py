@@ -565,10 +565,16 @@ def _shift_rows(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
     The spectra with each row of the slit shifted by some columns,
     the radiance of each column going into the two columns it overlaps once
     shifted, which keeps the total of each row away from the ends of the
-    spectrum.
+    spectrum and from its columns with no data.
 
-    A column which takes radiance from beyond the ends of the spectrum,
-    or from a column with no data, has no data once shifted.
+    Once shifted, each column takes its radiance from the two columns it
+    overlaps.
+    If the one it overlaps less lies beyond the ends of the spectrum,
+    or has no data, it takes all of its radiance from the other,
+    so a shift of less than half a column leaves no more columns without
+    data than there were, however many times it is made.
+    If the one it overlaps more lies beyond the ends or has no data,
+    it has no data, so a column with no data moves with the shift.
 
     Parameters
     ----------
@@ -582,16 +588,21 @@ def _shift_rows(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
     source = np.arange(num)[np.newaxis, :] + shift[:, np.newaxis]
     low = np.floor(source).astype(int)
     fraction = source - low
-    valid = (low >= 0) & (low < num) & ((fraction == 0) | (low + 1 < num))
-    index_low = np.clip(low, 0, num - 1)[np.newaxis]
-    index_high = np.clip(low + 1, 0, num - 1)[np.newaxis]
-    value_low = np.take_along_axis(radiance, index_low, axis=~0)
-    value_high = np.take_along_axis(radiance, index_high, axis=~0)
-    # a whole number of columns takes nothing from the next column,
-    # which may have no data
+
+    def take(index: np.ndarray) -> np.ndarray:
+        """The radiances of some columns, with none beyond the ends of the spectrum."""
+        inside = (index >= 0) & (index < num)
+        clipped = np.clip(index, 0, num - 1)[np.newaxis]
+        value = np.take_along_axis(radiance, clipped, axis=~0)
+        return np.where(inside[np.newaxis], value, np.nan)
+
+    value_low = take(low)
+    value_high = take(low + 1)
     shared = (1 - fraction) * value_low + fraction * value_high
-    result = np.where(fraction > 0, shared, value_low)
-    return np.where(valid[np.newaxis], result, np.nan)
+    # the column overlapped more, alone, where the other has no data,
+    # as a whole number of columns takes nothing from the next column
+    most = np.where(fraction <= 0.5, value_low, value_high)
+    return np.where(np.isnan(shared), most, shared)
 
 
 def _fill_dead_columns(radiance: np.ndarray) -> np.ndarray:
@@ -1709,7 +1720,12 @@ class SpectrographObservation(
         The radiance of each column is shared between the two columns it
         overlaps once shifted, which keeps the total radiance of each row
         but adds as much as a quarter of a column squared to the variance of a
-        line, and a column next to one with no data has no data once shifted.
+        line.
+        Next to a column with no data or the end of the spectrum,
+        a column takes all of its radiance from the column it overlaps more,
+        or has no data if that is the one with none,
+        so shifting the spectra again, as the other corrections do,
+        takes no more columns from their ends.
         The tilt removed is not recorded,
         and the spectra of the rows no longer lie where the wavelengths
         of the files, plus :attr:`shift_wavelength`, put them.
@@ -1835,8 +1851,12 @@ class SpectrographObservation(
         The radiance of each column is shared between the two columns it
         overlaps once shifted, which keeps the total radiance of each
         exposure but adds as much as a quarter of a column squared to the
-        variance of a line, and a column next to one with no data has no data
-        once shifted.
+        variance of a line.
+        Next to a column with no data or the end of the spectrum,
+        a column takes all of its radiance from the column it overlaps more,
+        or has no data if that is the one with none,
+        so shifting the spectra again, as the other corrections do,
+        takes no more columns from their ends.
         The drift removed is not recorded,
         and the spectra of the exposures no longer lie where the wavelengths
         of the files, plus :attr:`shift_wavelength`, put them.
@@ -2035,8 +2055,12 @@ class SpectrographObservation(
         The radiance of each column is shared between the two columns it
         overlaps once shifted, which keeps the total radiance of each
         exposure but adds as much as a quarter of a column squared to the
-        variance of a line, and a column next to one with no data has no data
-        once shifted.
+        variance of a line.
+        Next to a column with no data or the end of the spectrum,
+        a column takes all of its radiance from the column it overlaps more,
+        or has no data if that is the one with none,
+        so shifting the spectra again, as the other corrections do,
+        takes no more columns from their ends.
         The trend removed is not recorded,
         and the spectra of the exposures no longer lie where the wavelengths
         of the files, plus :attr:`shift_wavelength`, put them.

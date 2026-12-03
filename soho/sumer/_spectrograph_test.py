@@ -354,13 +354,29 @@ def test_shift_rows(shift: float):
 
 
 def test_shift_rows_ends():
-    """A column which takes radiance from beyond the spectrum, or from a column
-    with no data, has no data."""
+    """
+    A column whose larger part lies beyond the spectrum, or in a column with
+    no data, has no data, and one whose smaller part does takes all of its
+    radiance from its larger part.
+    """
     radiance = _lines(np.array([0.0]))
     radiance[:, :, 20] = np.nan
-    result = _shift_rows(radiance, np.array([0.5]))
-    assert np.all(np.isnan(result[:, :, [19, 20, ~0]]))
-    assert np.all(np.isfinite(result[:, :, [18, 21, ~1]]))
+    small = _shift_rows(radiance, np.array([0.3]))
+    assert np.all(np.isnan(small[:, :, 20]))
+    assert np.all(np.isfinite(small[:, :, [0, 18, 19, 21, ~1, ~0]]))
+    assert np.array_equal(small[:, :, [19, ~0]], radiance[:, :, [19, ~0]])
+    # shifting again leaves no more columns without data
+    again = _shift_rows(small, np.array([0.3]))
+    assert np.array_equal(np.isnan(again), np.isnan(small))
+    back = _shift_rows(radiance, np.array([-0.3]))
+    assert np.all(np.isnan(back[:, :, 20]))
+    assert np.all(np.isfinite(back[:, :, [0, 19, 21, ~0]]))
+    assert np.array_equal(back[:, :, [0, 21]], radiance[:, :, [0, 21]])
+    # a column with no data moves with the shift
+    large = _shift_rows(radiance, np.array([0.7]))
+    assert np.all(np.isnan(large[:, :, [19, ~0]]))
+    assert np.all(np.isfinite(large[:, :, [18, 20, 21, ~1]]))
+    assert np.array_equal(large[:, :, 20], radiance[:, :, 21])
     # a whole number of columns takes nothing from the next one
     whole = _shift_rows(radiance, np.array([1.0]))
     assert np.all(np.isnan(whole[:, :, [19, ~0]]))
