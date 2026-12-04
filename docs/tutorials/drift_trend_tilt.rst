@@ -60,6 +60,13 @@ wavelength.
 Leave out the pixels fainter than 5% of the 95th percentile,
 whose centroids are mostly noise,
 and the pixels with no data in the band, such as those of a dead column.
+The methods below move the wavelengths of each exposure or row of the slit
+rather than resampling the spectra,
+so a column whose middle lies near the edge of the band would fall inside
+the band in some pixels and outside it in their neighbours.
+Resample the spectra onto one set of wavelengths first, with
+:meth:`~soho.sumer.SpectrographObservation.regrid_wavelength`,
+which leaves an observation whose wavelengths were never moved as it is.
 
 .. jupyter-execute::
 
@@ -72,6 +79,7 @@ and the pixels with no data in the band, such as those of a dead column.
         The centroid of the line in each pixel,
         within a band about its rest wavelength.
         """
+        obs = obs.regrid_wavelength()
         axis = obs.axis_wavelength
         velocity = obs.inputs.velocity.cell_centers(axis)
         in_band = np.abs(velocity) <= velocity_band
@@ -134,9 +142,13 @@ Remove the shifts
 Remove the drift first, so that the sinusoid stays out of the straight
 line which :meth:`~soho.sumer.SpectrographObservation.remove_trend` fits.
 Each method returns a new observation,
-whose spectra are shifted by fractions of a column,
+whose wavelengths are moved, for each exposure or each row of the slit,
+by the shift it removes, which
+:attr:`~soho.sumer.SpectrographObservation.shift_wavelength` records,
 and keeps the mean profile of the line where it was,
 so the mean Doppler velocity of the raster does not change.
+The spectra themselves are not resampled,
+which would widen the line a little each time.
 
 .. jupyter-execute::
 
@@ -247,3 +259,8 @@ which holds in the quiet Sun on the disk, as here, but not everywhere.
 
 Their documentation gives the evidence that each shift is instrumental,
 and how each is measured.
+Where every pixel needs the same wavelengths,
+as a band cut at fixed velocities or a model of the spectra does,
+resample the spectra once, after all three, with
+:meth:`~soho.sumer.SpectrographObservation.regrid_wavelength`,
+as the Dopplergrams above do.

@@ -575,49 +575,114 @@ def _vertices(centers: np.ndarray, width: float) -> np.ndarray:
     return np.concatenate([[first], middle, [last]])
 
 
-def _shift_rows(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
+def _shift_pixels(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
     """
-    The spectra with each row of the slit shifted by some columns,
+    The spectra with each pixel shifted by some columns,
     the radiance of each column going into the two columns it overlaps once
-    shifted, which keeps the total of each row away from the ends of the
-    spectrum and from its columns with no data.
+    shifted, which keeps the total of each spectrum away from its ends and
+    from its columns with no data.
 
-    Once shifted, each column takes its radiance from the two columns it
-    overlaps.
-    If the one it overlaps less lies beyond the ends of the spectrum,
-    or has no data, it takes all of its radiance from the other,
-    so a shift of less than half a column leaves no more columns without
-    data than there were, however many times it is made.
-    If the one it overlaps more lies beyond the ends or has no data,
-    it has no data, so a column with no data moves with the shift.
+    A column which takes radiance from beyond the ends of the spectrum,
+    or from a column with no data, has no data once shifted,
+    and a shift of a whole number of columns takes nothing from the next one.
 
     Parameters
     ----------
     radiance
         The radiances, along the exposures, the slit, and wavelength.
     shift
-        For each row of the slit, how many columns toward the start of the
-        spectrum it moves.
+        For each pixel, along the exposures and the slit or broadcast to them,
+        how many columns toward the start of the spectrum it moves.
     """
     num = radiance.shape[~0]
-    source = np.arange(num)[np.newaxis, :] + shift[:, np.newaxis]
-    low = np.floor(source).astype(int)
-    fraction = source - low
+    spectra = radiance.reshape(-1, num)
+    shift = np.broadcast_to(shift, radiance.shape[:~0]).ravel()
+    whole = np.floor(shift)
+    result = np.full(spectra.shape, np.nan)
+    # the pixels which move by the same whole number of columns at once
+    for number in np.unique(whole):
+        index = np.flatnonzero(whole == number)
+        selected = spectra[index]
+        fraction = (shift[index] - number)[:, np.newaxis]
+        low = _columns_after(selected, int(number))
+        high = _columns_after(selected, int(number) + 1)
+        # a whole number of columns takes nothing from the next column,
+        # which may have no data
+        shared = (1 - fraction) * low + fraction * high
+        result[index] = np.where(fraction > 0, shared, low)
+    return result.reshape(radiance.shape)
 
-    def take(index: np.ndarray) -> np.ndarray:
-        """The radiances of some columns, with none beyond the ends of the spectrum."""
-        inside = (index >= 0) & (index < num)
-        clipped = np.clip(index, 0, num - 1)[np.newaxis]
-        value = np.take_along_axis(radiance, clipped, axis=~0)
-        return np.where(inside[np.newaxis], value, np.nan)
 
-    value_low = take(low)
-    value_high = take(low + 1)
-    shared = (1 - fraction) * value_low + fraction * value_high
-    # the column overlapped more, alone, where the other has no data,
-    # as a whole number of columns takes nothing from the next column
-    most = np.where(fraction <= 0.5, value_low, value_high)
-    return np.where(np.isnan(shared), most, shared)
+def _moves(shift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    The moves of the corners of the pixels along one axis,
+    from the moves of the pixels interpolated halfway between them and
+    extrapolated at the ends, as :func:`_vertices` places the edges of the
+    raster steps,
+    and the move of each pixel which they give, the mean of the moves of its
+    corners,
+    which is the move asked for where it changes in proportion to the pixel,
+    and a little less than it where it curves.
+
+    Parameters
+    ----------
+    shift
+        The move asked for of each pixel along the axis.
+    """
+    corners = _vertices(np.asarray(shift, dtype=float), 0)
+    return corners, (corners[1:] + corners[:~0]) / 2
+
+
+def _shift_spectra(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
+    """
+    The spectra with each pixel shifted by some columns, as
+    :func:`_shift_pixels` shifts them, with the columns which have no data in
+    any pixel, the dead columns of the detector, filled by interpolation
+    first, as :func:`_fill_dead_columns` fills them,
+    so that the columns beside them keep their data,
+    and then left with no data again where they land,
+    in the column which takes the larger part of its radiance from them.
+
+    Parameters
+    ----------
+    radiance
+        The radiances, along the exposures, the slit, and wavelength.
+    shift
+        For each pixel, along the exposures and the slit or broadcast to them,
+        how many columns toward the start of the spectrum it moves.
+    """
+    dead = ~np.any(np.isfinite(radiance), axis=tuple(range(radiance.ndim - 1)))
+    result = _shift_pixels(_fill_dead_columns(radiance), shift)
+    if not np.any(dead):
+        return result
+    dead = np.broadcast_to(dead.astype(float), radiance.shape)
+    landed = _shift_pixels(dead, np.round(shift))
+    return np.where(landed == 1, np.nan, result)
+
+
+def _columns_after(radiance: np.ndarray, number: int) -> np.ndarray:
+    """
+    The spectra with each column taking the radiance of the column a number
+    of columns after it, or no data where that lies beyond the ends of the
+    spectrum.
+
+    Parameters
+    ----------
+    radiance
+        The radiances, along wavelength last.
+    number
+        How many columns after each column the one it takes lies,
+        which is negative for a column before it.
+    """
+    num = radiance.shape[~0]
+    result = np.full(radiance.shape, np.nan)
+    if abs(number) >= num:
+        return result
+    if number >= 0:
+        result[..., : num - number] = radiance[..., number:]
+    else:
+        result[..., -number:] = radiance[..., : num + number]
+    return result
 
 
 def _fill_dead_columns(radiance: np.ndarray) -> np.ndarray:
@@ -801,6 +866,63 @@ def _centroids_blocks(
     return result
 
 
+def _fit_robust(
+    design: np.ndarray,
+    values: np.ndarray,
+    enough: Callable[[np.ndarray], bool],
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    The coefficients of a linear model fitted to some points by least squares,
+    and fitted again without the points more than four robust standard
+    deviations from it, if the points kept are enough,
+    and which points were kept, all of them if it was not fitted again.
+
+    Parameters
+    ----------
+    design
+        The design matrix, along the points and the coefficients.
+    values
+        The value of each point.
+    enough
+        Whether the points kept, given as a mask, are enough to fit again.
+    """
+    coefficients, *_ = np.linalg.lstsq(design, values, rcond=None)
+    residual = values - design @ coefficients
+    scatter = 1.4826 * np.median(np.abs(residual))
+    kept = np.abs(residual) <= 4 * scatter
+    if scatter > 0 and enough(kept):
+        coefficients, *_ = np.linalg.lstsq(design[kept], values[kept], rcond=None)
+        return coefficients, kept
+    return coefficients, np.ones_like(kept)
+
+
+def _design_plane(coordinate: np.ndarray, other: np.ndarray) -> None | np.ndarray:
+    """
+    The design matrix of a plane in a coordinate and another, along the points
+    and the constant, the slope along the coordinate, and the slope along the
+    other,
+    or of a straight line in the coordinate alone, without the last,
+    if the points all lie at one value of the other coordinate,
+    or :obj:`None` if the points do not tell the slope along the coordinate,
+    since they lie at one value of it,
+    or on one straight line which crosses both coordinates.
+
+    Parameters
+    ----------
+    coordinate
+        The coordinate of each point.
+    other
+        The other coordinate of each point.
+    """
+    plane = np.stack([np.ones_like(coordinate), coordinate, other], axis=~0)
+    if coordinate.size >= 3 and np.linalg.matrix_rank(plane) == 3:
+        return plane
+    line = plane[:, :2]
+    if np.ptp(other) == 0 and np.linalg.matrix_rank(line) == 2:
+        return line
+    return None
+
+
 def _slope_plane(
     coordinate: np.ndarray,
     other: np.ndarray,
@@ -811,8 +933,10 @@ def _slope_plane(
     fitted to some points by least squares,
     and fitted again without the points more than four robust standard
     deviations from it,
-    or not a number (NaN) if the points with values lie at fewer than two
-    values of the coordinate.
+    or of a straight line where the points lie at one value of the other
+    coordinate,
+    or not a number (NaN) where the points with values do not tell the slope,
+    as :func:`_design_plane` decides.
 
     Parameters
     ----------
@@ -824,26 +948,168 @@ def _slope_plane(
         The value of each point, or NaN for a point with none.
     """
     finite = np.isfinite(value)
-    coordinate = coordinate[finite]
-    value = value[finite]
-    if np.unique(coordinate).size < 2:
+    if not np.any(finite):
         return np.nan
-    design = np.stack([np.ones_like(coordinate), coordinate, other[finite]], axis=~0)
-    coefficients, *_ = np.linalg.lstsq(design, value, rcond=None)
-    residual = value - design @ coefficients
-    scatter = 1.4826 * np.median(np.abs(residual))
-    kept = np.abs(residual) <= 4 * scatter
-    if scatter > 0 and np.unique(coordinate[kept]).size >= 2:
-        coefficients, *_ = np.linalg.lstsq(design[kept], value[kept], rcond=None)
+    design = _design_plane(coordinate[finite], other[finite])
+    if design is None:
+        return np.nan
+    num_coefficient = design.shape[~0]
+
+    def enough(kept: np.ndarray) -> bool:
+        """Whether the points kept still tell every coefficient."""
+        return bool(np.linalg.matrix_rank(design[kept]) == num_coefficient)
+
+    coefficients, _ = _fit_robust(design, value[finite], enough)
     return float(coefficients[1])
 
 
+def _slope_blocks(
+    centroid: np.ndarray,
+    coordinate: np.ndarray,
+    other: np.ndarray,
+) -> float:
+    """
+    The slope along a coordinate of the plane through the median centroids of
+    the blocks of the spectra, as :func:`_slope_plane` fits it, with each
+    block at the mean of the coordinates of its elements.
+
+    Parameters
+    ----------
+    centroid
+        The median centroid of each block, along the runs of the other
+        coordinate and the runs of the coordinate,
+        as :func:`_centroids_blocks` finds them.
+    coordinate
+        The coordinate of each element along the second axis of the spectra.
+    other
+        The coordinate of each element along the first axis of the spectra.
+    """
+    middles_other, middles = np.meshgrid(
+        _middles(other, centroid.shape[0]),
+        _middles(coordinate, centroid.shape[1]),
+        indexing="ij",
+    )
+    return _slope_plane(middles.ravel(), middles_other.ravel(), centroid.ravel())
+
+
+def _secant(
+    measure: Callable[[float], float],
+    measured_first: float,
+    limit: float,
+    tolerance: float,
+    num_iteration: int,
+) -> float:
+    """
+    The size of a shift which leaves least of itself in the measurements once
+    it is removed, found by the secant method from removing none,
+    or zero if none of those tried measured less than removing none.
+
+    The measurements of a line within a band take in a fraction of a shift,
+    so each step divides what is still measured by the fraction the last step
+    took in.
+    The search stops once a shift measures less than `tolerance`,
+    or can no longer be measured,
+    or the measurements respond to a step by less than :data:`_response_min`
+    or more than :data:`_response_max` of it, as no line's would,
+    or it cannot step any further within `limit`,
+    or after `num_iteration` steps.
+
+    Parameters
+    ----------
+    measure
+        What is measured once a shift of a size is removed,
+        or not a number (NaN) if it cannot be measured.
+    measured_first
+        What is measured with no shift removed.
+    limit
+        The largest size of a shift, either way.
+    tolerance
+        How small a measurement has to be to stop the search.
+    num_iteration
+        The most times the shift is measured again.
+    """
+    size_old, measured_old = 0.0, measured_first
+    tried = {size_old: measured_old}
+    size = float(np.clip(measured_old, -limit, limit))
+    for _ in range(num_iteration):
+        if size == size_old:
+            break
+        measured_new = measure(size)
+        if not np.isfinite(measured_new):
+            break
+        tried[size] = measured_new
+        if abs(measured_new) < tolerance:
+            break
+        # the measurements of a line take in a fraction of the shift removed
+        response = -(measured_new - measured_old) / (size - size_old)
+        if not _response_min <= response <= _response_max:
+            break
+        size_next = float(np.clip(size + measured_new / response, -limit, limit))
+        size_old, measured_old = size, measured_new
+        size = size_next
+    return min(tried, key=lambda s: abs(tried[s]))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Band:
+    """
+    The spectra over which a line is measured, within a band around zero
+    velocity, as :meth:`SpectrographObservation._band` cuts them.
+
+    The wavelengths of the pixels can differ by a shift from one pixel to the
+    next, once :meth:`SpectrographObservation.remove_drift`,
+    :meth:`SpectrographObservation.remove_trend`, or
+    :meth:`SpectrographObservation.remove_tilt` have moved them,
+    so the spectra are measured on one set of columns, :attr:`velocity`,
+    onto which :meth:`aligned` resamples them.
+    """
+
+    cube: np.ndarray
+    """
+    The radiances of the band and the columns around it, as the files place
+    them, along the exposures, the slit, and wavelength,
+    with the columns which have no data in any pixel filled by interpolation.
+    """
+
+    offset: np.ndarray
+    """
+    How far the Doppler velocities of the columns of each pixel lie below
+    those of :attr:`velocity`, in kilometers per second,
+    along the exposures and the slit, or broadcast to them.
+    """
+
+    velocity: np.ndarray
+    """
+    The Doppler velocity of the middle of each column on which the spectra are
+    measured, in kilometers per second.
+    """
+
+    in_band: np.ndarray
+    """Whether each column is within the band."""
+
+    step: float
+    """The Doppler velocity from one column to the next, in kilometers per second."""
+
+    def aligned(self, shift: float | np.ndarray = 0) -> np.ndarray:
+        """
+        The radiances resampled onto the columns of :attr:`velocity`,
+        with the line of each pixel moved toward the blue by a shift,
+        as :func:`_shift_pixels` moves them.
+
+        Parameters
+        ----------
+        shift
+            For each pixel, along the exposures and the slit or broadcast to
+            them, the Doppler velocity in kilometers per second by which its
+            line is moved toward the blue,
+            as if its wavelengths were moved toward the red by as much.
+        """
+        return _shift_pixels(self.cube, (self.offset + shift) / self.step)
+
+
 def _remove_line(
-    radiance: np.ndarray,
-    cube: np.ndarray,
-    velocity: np.ndarray,
-    in_band: np.ndarray,
-    step: float,
+    band: _Band,
+    along_exposures: bool,
     coordinate: np.ndarray,
     other: np.ndarray,
     span_min: float,
@@ -854,70 +1120,76 @@ def _remove_line(
     num_iteration: int,
 ) -> None | np.ndarray:
     """
-    The spectra with each row of the slit shifted to remove a shift of the
-    line which changes in proportion to a coordinate of the rows,
-    as :meth:`SpectrographObservation.remove_tilt` describes,
-    or :obj:`None` if nothing is to be shifted.
+    The Doppler velocity, in kilometers per second, by which to move the line
+    of each row of the slit, or of each exposure, toward the blue to remove a
+    shift of the line which changes in proportion to a coordinate of them,
+    as :meth:`SpectrographObservation.remove_tilt` and
+    :meth:`SpectrographObservation.remove_trend` describe,
+    or :obj:`None` if nothing is to be removed.
 
     Parameters
     ----------
-    radiance
-        The radiances, along the exposures, the rows, and wavelength.
-    cube
-        The radiances of the band and the columns around it,
-        as :meth:`SpectrographObservation._band` cuts them.
-    velocity
-        The Doppler velocity of the middle of each column of `cube`.
-    in_band
-        Whether each column of `cube` is within the band.
-    step
-        The velocity from one column to the next.
+    band
+        The spectra over which the line is measured.
+    along_exposures
+        Whether the line changes along the exposures,
+        rather than along the rows of the slit.
     coordinate
-        The coordinate of each row.
+        The coordinate of each row, or of each exposure.
     other
-        The coordinate of each exposure, in which the plane is also fitted.
+        The coordinate of each exposure, or of each row,
+        in which the plane is also fitted.
     span_min
-        The least span of the coordinates of the rows whose centroids are
-        measured, in the unit of `coordinate`.
+        The least span of the coordinates of the rows, or exposures, whose
+        centroids are measured, in the unit of `coordinate`.
     velocity_band
-        The half width of the band, in the unit of `velocity`.
+        The half width of the band, in kilometers per second.
     fraction_bright
         The least radiance of a bright pixel over the band,
         relative to the 95th percentile of those radiances.
     num_min
         The least number of bright pixels in a block for its median.
     tolerance
-        How small the change of the centroids across the rows measured
-        has to be once the line is removed, in the unit of `velocity`.
+        How small the change of the centroids across the rows, or exposures,
+        measured has to be once the line is removed, in kilometers per second.
     num_iteration
         The most times the line is measured again, after it is first
         measured as the spectra are.
     """
-    runs = _runs(coordinate.size, _num_block)
-    # the coordinates of the middle of each block, along the runs of
-    # exposures and the runs of rows
-    middles_other, middles = np.meshgrid(
-        _middles(other, _num_block),
-        _middles(coordinate, _num_block),
-        indexing="ij",
-    )
+
+    def cube(shift: np.ndarray) -> np.ndarray:
+        """
+        The radiances measured, with the line of each element of `coordinate`
+        moved toward the blue by a shift, in km/s, as
+        :meth:`SpectrographObservation._with_shift` would move it,
+        along `other`, `coordinate`, and wavelength.
+        """
+        _, moved = _moves(shift)
+        if along_exposures:
+            return np.swapaxes(band.aligned(moved[:, np.newaxis]), 0, 1)
+        return band.aligned(moved[np.newaxis, :])
 
     def centroids(shift: np.ndarray) -> np.ndarray:
-        """The centroid of each block, with each row shifted by some columns."""
+        """The centroid of each block, with the line moved by a shift, in km/s."""
         return _centroids_blocks(
-            radiance=_shift_rows(cube, shift),
-            velocity=velocity,
+            radiance=cube(shift),
+            velocity=band.velocity,
             velocity_band=velocity_band,
             fraction_bright=fraction_bright,
             num_min=num_min,
             num_block=_num_block,
         )
 
-    def slope_of(centroid: np.ndarray) -> float:
-        """The slope along the rows of the plane through the centroids of the blocks."""
-        return _slope_plane(middles.ravel(), middles_other.ravel(), centroid.ravel())
-
-    centroid = centroids(np.zeros_like(coordinate))
+    aligned = cube(np.zeros_like(coordinate))
+    centroid = _centroids_blocks(
+        radiance=aligned,
+        velocity=band.velocity,
+        velocity_band=velocity_band,
+        fraction_bright=fraction_bright,
+        num_min=num_min,
+        num_block=_num_block,
+    )
+    runs = _runs(coordinate.size, _num_block)
     measured_runs = [
         run for j, run in enumerate(runs) if np.any(np.isfinite(centroid[:, j]))
     ]
@@ -929,61 +1201,29 @@ def _remove_line(
 
     # the shift is zero at the middle of the rows weighted by their
     # radiance in the band, which keeps the mean profile where it is
-    weight = np.nansum(cube[..., in_band], axis=(0, 2))
+    weight = np.nansum(aligned[..., band.in_band], axis=(0, 2))
     middle = float(np.sum(weight * coordinate) / np.sum(weight))
-    slope_min = tolerance / span
-    slope_max = 2 * velocity_band / span
 
     def measured(slope: float) -> float:
-        """The slope of the centroids, with the spectra shifted by a slope."""
-        return slope_of(centroids(slope * (coordinate - middle) / step))
-
-    slope_old = 0.0
-    measured_old = slope_of(centroid)
-    if not np.isfinite(measured_old) or abs(measured_old) < slope_min:
-        return None
-    tried = {slope_old: measured_old}
-    slope = float(np.clip(measured_old, -slope_max, slope_max))
-    for _ in range(num_iteration):
-        measured_new = measured(slope)
-        if not np.isfinite(measured_new):
-            break
-        tried[slope] = measured_new
-        if abs(measured_new) < slope_min:
-            break
-        # the centroids of a line measure a fraction of the slope removed
-        response = -(measured_new - measured_old) / (slope - slope_old)
-        if not _response_min <= response <= _response_max:
-            break
-        slope_next = float(
-            np.clip(slope + measured_new / response, -slope_max, slope_max)
+        """The slope of the centroids, with the line moved by a slope."""
+        return _slope_blocks(
+            centroids(slope * (coordinate - middle)), coordinate, other
         )
-        if slope_next == slope:
-            break
-        slope_old, measured_old = slope, measured_new
-        slope = slope_next
 
-    best = min(tried, key=lambda s: abs(tried[s]))
+    measured_first = _slope_blocks(centroid, coordinate, other)
+    slope_min = tolerance / span
+    if not np.isfinite(measured_first) or abs(measured_first) < slope_min:
+        return None
+    best = _secant(
+        measure=measured,
+        measured_first=measured_first,
+        limit=2 * velocity_band / span,
+        tolerance=slope_min,
+        num_iteration=num_iteration,
+    )
     if best == 0:
         return None
-    return _shift_rows(radiance, best * (coordinate - middle) / step)
-
-
-def _shift_exposures(radiance: np.ndarray, shift: np.ndarray) -> np.ndarray:
-    """
-    The spectra with each exposure shifted by some columns,
-    as :func:`_shift_rows` shifts each row of the slit.
-
-    Parameters
-    ----------
-    radiance
-        The radiances, along the exposures, the slit, and wavelength.
-    shift
-        For each exposure, how many columns toward the start of the
-        spectrum it moves.
-    """
-    shifted = _shift_rows(np.swapaxes(radiance, 0, 1), shift)
-    return np.swapaxes(shifted, 0, 1)
+    return best * (coordinate - middle)
 
 
 def _centroids_exposures(
@@ -1058,13 +1298,21 @@ def _sinusoid_coefficients(
         The period, in the unit of `time`.
     """
     design = _design_sinusoid(time, period)
-    coefficients, *_ = np.linalg.lstsq(design, values, rcond=None)
-    residual = values - design @ coefficients
-    scatter = 1.4826 * np.median(np.abs(residual))
-    kept = np.abs(residual) <= 4 * scatter
-    if scatter > 0 and np.count_nonzero(kept) >= _num_sinusoid:
-        coefficients, *_ = np.linalg.lstsq(design[kept], values[kept], rcond=None)
+    coefficients, _ = _fit_robust(design, values, _enough_sinusoid)
     return coefficients[2:]
+
+
+def _enough_sinusoid(kept: np.ndarray) -> bool:
+    """
+    Whether the points kept, given as a mask, are enough to fit a straight
+    line plus a sinusoid again.
+
+    Parameters
+    ----------
+    kept
+        Whether each point is kept.
+    """
+    return bool(np.count_nonzero(kept) >= _num_sinusoid)
 
 
 def _sinusoid(
@@ -1100,12 +1348,8 @@ def _sinusoid(
         return float(periods[int(np.argmin(costs))])
 
     period = best(time, values)
-    design = _design_sinusoid(time, period)
-    coefficients, *_ = np.linalg.lstsq(design, values, rcond=None)
-    residual = values - design @ coefficients
-    scatter = 1.4826 * np.median(np.abs(residual))
-    kept = np.abs(residual) <= 4 * scatter
-    if scatter > 0 and np.count_nonzero(kept) >= _num_sinusoid:
+    _, kept = _fit_robust(_design_sinusoid(time, period), values, _enough_sinusoid)
+    if not np.all(kept):
         period = best(time[kept], values[kept])
     return period, _sinusoid_coefficients(time, values, period)
 
@@ -1170,6 +1414,17 @@ class SpectrographObservation(
     line in the loaded exposures at its rest wavelength,
     which removes any real net shift of the region too,
     and :attr:`shift_wavelength` records the shift.
+    :meth:`remove_drift`, :meth:`remove_trend`, and :meth:`remove_tilt`
+    move the wavelengths of each exposure, or of each row of the slit,
+    further, to remove the shifts of the spectrum which SUMER makes during an
+    observation, without resampling the radiances,
+    so the wavelengths can then differ by a shift from one pixel to the next.
+    They then vary along :attr:`axis_detector_x` and :attr:`axis_detector_y`
+    too, at the edges of the pixels as the other coordinates are,
+    so the wavelengths of a pixel are the mean of those of its corners,
+    as ``cell_centers`` along all three axes gives them,
+    and :meth:`regrid_wavelength` resamples the spectra once onto one set of
+    wavelengths for what needs it.
 
     The radiances are those of the level-1 files, which are calibrated for the
     first order of the grating (``RADORDER = 1``) per angstrom.
@@ -1195,13 +1450,17 @@ class SpectrographObservation(
     slit: str = ""
     """The slit, as the files name it, such as ``<2> 1.0" * 300" centered``."""
 
-    shift_wavelength: u.Quantity = dataclasses.field(
+    shift_wavelength: u.Quantity | na.AbstractScalar = dataclasses.field(
         default_factory=lambda: 0 * u.AA,
     )
     """
-    How far the wavelengths were moved from those the files give,
-    to zero the line as :meth:`from_level1` was asked to.
-    Add it to the wavelengths to get those of the files.
+    How far the wavelengths of each pixel were moved from those the files give,
+    by :meth:`from_level1` to zero the line as it was asked to,
+    and by :meth:`remove_drift`, :meth:`remove_trend`, and
+    :meth:`remove_tilt`, along the exposures and the slit once they have
+    moved them.
+    Add it to the wavelengths to get those of the files,
+    which holds after :meth:`regrid_wavelength` too.
     """
 
     axis_wavelength: str = "wavelength"
@@ -1618,45 +1877,53 @@ class SpectrographObservation(
 
     def _hours(self) -> np.ndarray:
         """
-        The middle of each exposure, in hours from the middle of the first,
-        from the starts and the end of the exposures which
-        :meth:`from_level1` gives as the times.
+        The middle of each exposure, its start plus half of its exposure time,
+        :attr:`timedelta`, in hours from the middle of the first,
+        from the starts of the exposures which :meth:`from_level1` gives as the
+        times.
+
+        The start of the next exposure would put the middle of an exposure in
+        the middle of the time before the next one, such as a gap in the
+        sequence.
         """
+        axis_x = self.axis_detector_x
         time = typing.cast(na.ScalarArray, self.inputs.time)
-        vertices = astropy.time.Time(time.ndarray_aligned((self.axis_detector_x,)))
+        vertices = astropy.time.Time(time.ndarray_aligned((axis_x,)))
         since = np.asarray((vertices - vertices[0]).to_value(u.hr), dtype=float)
-        middle = (since[1:] + since[:-1]) / 2
+        start = since[:~0]
+        timedelta = typing.cast(na.ScalarArray, na.as_named_array(self.timedelta))
+        timedelta = u.Quantity(timedelta.ndarray_aligned((axis_x,)))
+        exposure = np.asarray(timedelta.to_value(u.hr), dtype=float)
+        middle = start + np.broadcast_to(exposure, start.shape) / 2
         return middle - middle[0]
 
-    def _band(
-        self,
-        radiance: np.ndarray,
-        band: float,
-    ) -> None | tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    def _band(self, band: float) -> None | _Band:
         """
         The spectra over which the line is measured within a band around zero
         velocity, or :obj:`None` if no column is in the band,
         or the mean profile has no peak inside it.
 
-        The spectra are cut to the band and as many columns on each side as a
+        The spectra are measured on one set of columns, the mean of those of
+        the pixels, whose wavelengths differ by a shift alone.
+        They are cut to the band and as many columns on each side as a
         shift of twice the band, and the columns with no data in any pixel,
         the dead columns of the detector, are filled by interpolation.
-        They are returned with the velocity of the middle of each of their
-        columns, which of their columns are in the band,
-        and the change of the velocity from one column to the next.
 
         Parameters
         ----------
-        radiance
-            The radiances, along the exposures, the slit, and wavelength.
         band
             The half width of the band, in kilometers per second.
         """
-        velocities = typing.cast(na.AbstractScalarArray, self.inputs.velocity)
-        middles = velocities.cell_centers(self.axis_wavelength)
-        middles = typing.cast(na.ScalarArray, middles)
-        middles = middles.ndarray_aligned((self.axis_wavelength,))
-        velocity = np.asarray(typing.cast(u.Quantity, middles).to_value(u.km / u.s))
+        axes = (self.axis_detector_x, self.axis_detector_y, self.axis_wavelength)
+        common, below = self._wavelength_common()
+        rest = u.Quantity(self.inputs.wavelength_rest).to(u.AA)
+        equivalencies = u.doppler_optical(rest)
+        unit = u.km / u.s
+        middles = (common[1:] + common[:~0]) / 2 << u.AA
+        velocity = np.asarray(middles.to_value(unit, equivalencies=equivalencies))
+        # the optical Doppler velocity changes in proportion to the wavelength
+        offset = (rest + (below << u.AA)).to_value(unit, equivalencies=equivalencies)
+        offset = np.asarray(offset, dtype=float)
         step = float(np.mean(np.diff(velocity)))
 
         inside = np.flatnonzero(np.abs(velocity) <= band)
@@ -1665,20 +1932,158 @@ class SpectrographObservation(
         margin = int(np.ceil(2 * band / abs(step))) + 2
         start = max(int(inside[0]) - margin, 0)
         stop = min(int(inside[~0]) + margin + 1, velocity.size)
-        cube = _fill_dead_columns(radiance[..., start:stop])
-        velocity_cube = velocity[start:stop]
-        in_band = np.abs(velocity_cube) <= band
+        outputs = self.outputs[{self.axis_wavelength: slice(start, stop)}]
+        outputs = typing.cast(na.ScalarArray, outputs)
+        radiance = typing.cast(u.Quantity, outputs.ndarray_aligned(axes))
+        radiance = np.asarray(radiance.to_value(_unit_radiance), dtype=float)
+        velocity = velocity[start:stop]
+        result = _Band(
+            cube=_fill_dead_columns(radiance),
+            offset=offset,
+            velocity=velocity,
+            in_band=np.abs(velocity) <= band,
+            step=step,
+        )
 
         # the line has to make a peak of the mean profile inside the band
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            profile = np.nanmean(cube, axis=(0, 1))[in_band]
+            profile = np.nanmean(result.aligned(), axis=(0, 1))[result.in_band]
         if not np.any(np.isfinite(profile)):
             return None
         peak = int(np.nanargmax(profile))
         if peak == 0 or peak == profile.size - 1:
             return None
-        return cube, velocity_cube, in_band, step
+        return result
+
+    def _wavelength_common(self) -> tuple[np.ndarray, np.ndarray]:
+        """
+        The edges of the columns in wavelength, in angstroms, which are the
+        mean of those of the pixels,
+        and how far, in angstroms, the wavelengths of each pixel lie below
+        them, along the exposures and the slit,
+        with one element along those the wavelengths do not change along.
+
+        The wavelengths of each pixel are the mean of those of its corners,
+        and those of the pixels differ by a shift alone,
+        so the mean is found from the first edge of each.
+        """
+        axis_x = self.axis_detector_x
+        axis_y = self.axis_detector_y
+        axis_wavelength = self.axis_wavelength
+        wavelength = typing.cast(
+            na.ScalarArray, na.as_named_array(self.inputs.wavelength)
+        )
+        corner = {axis: 0 for axis in (axis_x, axis_y) if axis in wavelength.shape}
+        first = wavelength[{axis_wavelength: 0}].cell_centers((axis_x, axis_y))
+        first = typing.cast(na.ScalarArray, first)
+        first = u.Quantity(first.ndarray_aligned((axis_x, axis_y))).to_value(u.AA)
+        first = np.asarray(first, dtype=float)
+        one = typing.cast(na.ScalarArray, wavelength[corner])
+        one = u.Quantity(one.ndarray_aligned((axis_wavelength,))).to_value(u.AA)
+        one = np.asarray(one, dtype=float)
+        mean = float(np.mean(first))
+        common = one - one[0] + mean
+        return common, mean - first
+
+    def _with_shift(self, shift: np.ndarray, axis: str) -> "SpectrographObservation":
+        """
+        A copy with the wavelengths of each exposure, or of each row of the
+        slit, moved toward the red to move its line toward the blue by a
+        Doppler velocity, with the move added to :attr:`shift_wavelength`.
+
+        The wavelengths are given at the corners of the pixels,
+        so they are moved there by the shifts of the pixels on either side
+        interpolated halfway between them, and extrapolated at the ends,
+        and each pixel is moved by the mean of the moves of its corners,
+        as :func:`_moves` finds them,
+        which is its own shift where the shifts change in proportion to the
+        exposure or the row, as a trend or a tilt does,
+        and differs from it by less than a thousandth of the drift of two
+        hours over the minute or so between exposures;
+        the methods measure what they remove as moved so.
+
+        Parameters
+        ----------
+        shift
+            The Doppler velocity, in kilometers per second, by which the line
+            of each exposure, or of each row, is moved toward the blue.
+        axis
+            The axis along which `shift` is given,
+            :attr:`axis_detector_x` or :attr:`axis_detector_y`.
+        """
+        corners, pixels = _moves(shift)
+        rest = u.Quantity(self.inputs.wavelength_rest).to(u.AA)
+        equivalencies = u.doppler_optical(rest)
+
+        def wavelength(velocity: np.ndarray) -> na.ScalarArray:
+            """The move in wavelength of a move of the line by a velocity, in km/s."""
+            moved = u.Quantity(velocity, u.km / u.s).to(
+                u.AA, equivalencies=equivalencies
+            )
+            # the optical Doppler velocity changes in proportion to the wavelength
+            return na.ScalarArray(moved - rest, axes=axis)
+
+        inputs = dataclasses.replace(
+            self.inputs,
+            wavelength=self.inputs.wavelength - wavelength(corners),
+        )
+        return dataclasses.replace(
+            self,
+            inputs=inputs,
+            shift_wavelength=wavelength(pixels) + self.shift_wavelength,
+        )
+
+    def regrid_wavelength(self) -> "SpectrographObservation":
+        """
+        Resample the spectrum of each pixel onto one set of wavelengths,
+        the mean of those of the pixels,
+        for what needs every pixel on the same columns,
+        such as a centroid within a band cut at fixed velocities,
+        once :meth:`remove_drift`, :meth:`remove_trend`, or
+        :meth:`remove_tilt` have moved the wavelengths of each exposure,
+        or of each row of the slit.
+
+        The wavelengths of a pixel are the mean of those of its corners,
+        and those of the pixels differ by a shift alone,
+        so the radiance of each column goes into the two columns it overlaps
+        once shifted, which keeps the total radiance of each spectrum away from
+        its ends and from its columns with no data,
+        but adds as much as a quarter of a column squared to the variance of a
+        line, and a sixth on average,
+        which is why the corrections move the wavelengths instead,
+        and all of them are resampled here once.
+        A column which takes radiance from beyond the ends of the spectrum has
+        no data once resampled,
+        and a shift of a whole number of columns takes nothing from the next
+        one.
+        The columns with no data in any pixel, the dead columns of the
+        detector, are filled by interpolation for the resampling,
+        so the columns beside them keep their data,
+        and each has no data again in the column which takes the larger part
+        of its radiance from it.
+        :attr:`shift_wavelength` is kept, since the wavelengths of the files of
+        each pixel, resampled as its spectrum is, are still the wavelengths
+        plus it.
+
+        If the wavelengths are already the same in every pixel,
+        the observation is returned as it is.
+        """
+        wavelength = typing.cast(
+            na.ScalarArray, na.as_named_array(self.inputs.wavelength)
+        )
+        axis_wavelength = self.axis_wavelength
+        if not {self.axis_detector_x, self.axis_detector_y} & set(wavelength.shape):
+            return self
+        common, below = self._wavelength_common()
+        dispersion = float(np.mean(np.diff(common)))
+        # how many columns toward the start of the spectrum each pixel moves
+        radiance = _shift_spectra(self._radiance_aligned(), below / dispersion)
+        inputs = dataclasses.replace(
+            self.inputs,
+            wavelength=na.ScalarArray(common << u.AA, axes=axis_wavelength),
+        )
+        return dataclasses.replace(self._with_radiance(radiance), inputs=inputs)
 
     def remove_bad_steps(
         self,
@@ -1816,7 +2221,7 @@ class SpectrographObservation(
         num_iteration: int = 10,
     ) -> "SpectrographObservation":
         """
-        Shift the spectrum of each row of the slit to remove a tilt of the
+        Move the wavelengths of each row of the slit to remove a tilt of the
         spectrum along the slit:
         a shift of the line which changes in proportion to the position
         along the slit.
@@ -1837,7 +2242,8 @@ class SpectrographObservation(
         rows it crosses, and so pulls their medians,
         but it pulls the medians of few blocks,
         and the plane is fitted to blocks from all over the raster.
-        Each row is then shifted by the tilt, a straight line,
+        The wavelengths of each row are then moved by the tilt,
+        a straight line,
         which is zero at the middle of the rows weighted by their radiance
         in the band, so that the mean profile of the line,
         whose centroid :meth:`from_level1` puts at zero, does not move.
@@ -1845,15 +2251,16 @@ class SpectrographObservation(
         by the wings of the line beyond it and by the continuum under it,
         which makes a tilt measure as little as a third of itself,
         so the tilt removed is the one which leaves no tilt in the centroids
-        of the spectra once they are shifted by it,
-        found by the secant method,
-        and the radiances are shifted only once, by that tilt.
+        of the spectra once it is removed,
+        found by the secant method.
         The search steps only while the centroids respond to the tilt as
         those of a line do, it goes no further than a change of twice
         `velocity_band` from one end of the rows it measures to the other,
         and the tilt removed is the one which measured least of those tried.
-        Columns with no data in any pixel, the dead columns of the detector,
-        are filled by interpolation for the measurement only.
+        The spectra are measured on one set of columns,
+        onto which they are resampled for the measurement only,
+        and the columns with no data in any pixel, the dead columns of the
+        detector, are filled by interpolation for the measurement only too.
 
         If the mean profile has no peak within the band,
         or the blocks with enough bright pixels lie in fewer than two runs of
@@ -1875,18 +2282,27 @@ class SpectrographObservation(
         since the curvatures of O V seen in the quiet Sun are not seen in
         Si II, and so are not known to be instrumental.
 
-        The radiance of each column is shared between the two columns it
-        overlaps once shifted, which keeps the total radiance of each row
-        but adds as much as a quarter of a column squared to the variance of a
-        line.
-        Next to a column with no data or the end of the spectrum,
-        a column takes all of its radiance from the column it overlaps more,
-        or has no data if that is the one with none,
-        so shifting the spectra again, as the other corrections do,
-        takes no more columns from their ends.
-        The tilt removed is not recorded,
-        and the spectra of the rows no longer lie where the wavelengths
-        of the files, plus :attr:`shift_wavelength`, put them.
+        The radiances are not resampled,
+        which would add as much as a quarter of a column squared to the
+        variance of a line each time:
+        the wavelengths of each row are moved by the tilt instead,
+        and :attr:`shift_wavelength` records the move along the slit,
+        so the wavelengths then differ from one row to the next.
+        Resample the spectra onto one set of wavelengths with
+        :meth:`regrid_wavelength`, once, after the other corrections,
+        for what needs every pixel on the same columns,
+        such as a centroid within a band cut at fixed velocities,
+        which a column would otherwise cross the edge of from one pixel to
+        the next.
+
+        .. versionchanged:: 0.4.0
+            The tilt is the slope of a plane through the median centroids of
+            blocks of exposures and rows,
+            in place of a straight line through the median centroids of the
+            rows, so `num_min` counts the bright pixels of a block rather than
+            of a row,
+            and the wavelengths of each row are moved in place of shifting
+            its radiances.
 
         Parameters
         ----------
@@ -1905,23 +2321,18 @@ class SpectrographObservation(
             The most times the tilt is measured again, after it is first
             measured as the spectra are.
         """
-        radiance = self._radiance_aligned()
         band = float(typing.cast(float, velocity_band.to_value(u.km / u.s)))
 
         # The tilt is measured on the band alone, with as many columns on
         # each side as the largest shift the search can make.
-        measurement = self._band(radiance, band)
+        measurement = self._band(band)
         if measurement is None:
             return self
-        cube, velocity_cube, in_band, step = measurement
 
-        result = _remove_line(
-            radiance=radiance,
-            cube=cube,
-            velocity=velocity_cube,
-            in_band=in_band,
-            step=step,
-            coordinate=np.arange(radiance.shape[1], dtype=float),
+        shift = _remove_line(
+            band=measurement,
+            along_exposures=False,
+            coordinate=np.arange(measurement.cube.shape[1], dtype=float),
             other=self._hours(),
             span_min=0,
             velocity_band=band,
@@ -1930,9 +2341,9 @@ class SpectrographObservation(
             tolerance=float(typing.cast(float, tolerance.to_value(u.km / u.s))),
             num_iteration=num_iteration,
         )
-        if result is None:
+        if shift is None:
             return self
-        return self._with_radiance(result)
+        return self._with_shift(shift, self.axis_detector_y)
 
     def remove_drift(
         self,
@@ -1947,7 +2358,7 @@ class SpectrographObservation(
         num_iteration: int = 10,
     ) -> "SpectrographObservation":
         """
-        Shift the spectrum of each exposure to remove a periodic drift of the
+        Move the wavelengths of each exposure to remove a periodic drift of the
         spectrum with time:
         a shift of the line, the same all along the slit,
         which rises and falls as a sinusoid of a period of about two hours.
@@ -1974,7 +2385,7 @@ class SpectrographObservation(
         and a straight line in time plus a sinusoid is fitted to the medians
         of the exposures, for each of `num_period` periods from `period_min`
         to `period_max`, keeping the period which fits best.
-        Each exposure is then shifted by the sinusoid alone,
+        The wavelengths of each exposure are then moved by the sinusoid alone,
         less its mean weighted by the radiance of the exposures in the band,
         so that the mean profile of the line,
         whose centroid :meth:`from_level1` puts at zero, does not move;
@@ -1985,15 +2396,17 @@ class SpectrographObservation(
         As in :meth:`remove_tilt`, a centroid within a band measures as
         little as a third of a shift,
         so the drift removed is the sinusoid whose amplitude leaves none of it
-        in the centroids of the spectra once they are shifted by it,
-        found by the secant method, the radiances are shifted only once,
+        in the centroids of the spectra once it is removed,
+        found by the secant method,
         and the search steps only while the centroids respond to the
         amplitude as those of a line do,
         it goes no further than an amplitude of `velocity_band`,
         and the amplitude removed is the one which measured least of those
         tried.
-        Columns with no data in any pixel, the dead columns of the detector,
-        are filled by interpolation for the measurement only.
+        The spectra are measured on one set of columns,
+        onto which they are resampled for the measurement only,
+        and the columns with no data in any pixel, the dead columns of the
+        detector, are filled by interpolation for the measurement only too.
 
         If the exposures whose centroids are measured span less than
         `span_min`, too few periods to tell a sinusoid from a curve,
@@ -2001,24 +2414,26 @@ class SpectrographObservation(
         the disk,
         or the mean profile has no peak within the band,
         or fewer than five exposures have enough bright pixels,
+        or the period which fits best is the shortest or the longest tried,
+        of three or more, so that the periods tried do not bound it,
         or the sinusoid measures less than `tolerance` to begin with,
         the observation is returned as it is.
 
         This assumes that the Sun itself has no such periodic shift of the
         line, once it is averaged along the slit.
 
-        The radiance of each column is shared between the two columns it
-        overlaps once shifted, which keeps the total radiance of each
-        exposure but adds as much as a quarter of a column squared to the
-        variance of a line.
-        Next to a column with no data or the end of the spectrum,
-        a column takes all of its radiance from the column it overlaps more,
-        or has no data if that is the one with none,
-        so shifting the spectra again, as the other corrections do,
-        takes no more columns from their ends.
-        The drift removed is not recorded,
-        and the spectra of the exposures no longer lie where the wavelengths
-        of the files, plus :attr:`shift_wavelength`, put them.
+        The radiances are not resampled,
+        which would add as much as a quarter of a column squared to the
+        variance of a line each time:
+        the wavelengths of each exposure are moved by the drift instead,
+        and :attr:`shift_wavelength` records the move along the exposures,
+        so the wavelengths then differ from one exposure to the next.
+        Resample the spectra onto one set of wavelengths with
+        :meth:`regrid_wavelength`, once, after the other corrections,
+        for what needs every pixel on the same columns,
+        such as a centroid within a band cut at fixed velocities,
+        which a column would otherwise cross the edge of from one pixel to
+        the next.
 
         Parameters
         ----------
@@ -2047,7 +2462,6 @@ class SpectrographObservation(
             The most times the drift is measured again, after it is first
             measured as the spectra are.
         """
-        radiance = self._radiance_aligned()
         band = float(typing.cast(float, velocity_band.to_value(u.km / u.s)))
         change_min = float(typing.cast(float, tolerance.to_value(u.km / u.s)))
         hours_min = float(typing.cast(float, span_min.to_value(u.hr)))
@@ -2060,16 +2474,19 @@ class SpectrographObservation(
 
         # The drift is measured on the band alone, with as many columns on
         # each side as the largest shift the search can make.
-        measurement = self._band(radiance, band)
+        measurement = self._band(band)
         if measurement is None:
             return self
-        cube, velocity_cube, in_band, step = measurement
 
         def centroids(shift: np.ndarray) -> np.ndarray:
-            """The centroid of each exposure, with each shifted by some columns."""
+            """
+            The centroid of each exposure, with its line moved by a shift,
+            in km/s, as :meth:`_with_shift` would move it.
+            """
+            _, moved = _moves(shift)
             return _centroids_exposures(
-                radiance=_shift_exposures(cube, shift),
-                velocity=velocity_cube,
+                radiance=measurement.aligned(moved[:, np.newaxis]),
+                velocity=measurement.velocity,
                 velocity_band=band,
                 fraction_bright=fraction_bright,
                 num_min=num_min,
@@ -2082,6 +2499,8 @@ class SpectrographObservation(
         if np.ptp(hours[finite]) < hours_min:
             return self
         period, coefficients = _sinusoid(hours[finite], centroid[finite], periods)
+        if periods.size > 2 and period in (periods[0], periods[~0]):
+            return self
         amplitude_first = float(np.hypot(*coefficients))
         if amplitude_first < change_min:
             return self
@@ -2091,48 +2510,32 @@ class SpectrographObservation(
         # where it is.
         direction = coefficients / amplitude_first
         shape = _design_sinusoid(hours, period)[:, 2:] @ direction
-        weight = np.nansum(cube[..., in_band], axis=(1, 2))
+        aligned = measurement.aligned()
+        weight = np.nansum(aligned[..., measurement.in_band], axis=(1, 2))
         shape = shape - np.sum(weight * shape) / np.sum(weight)
 
         def measured(amplitude: float) -> float:
             """
             The amplitude of the sinusoid first measured in the centroids,
-            with the spectra shifted by a sinusoid of an amplitude.
+            with the line moved by a sinusoid of an amplitude, in km/s.
             """
-            centroid = centroids(amplitude * shape / step)
+            centroid = centroids(amplitude * shape)
             finite = np.isfinite(centroid)
             if np.count_nonzero(finite) < _num_sinusoid:
                 return np.nan
             fitted = _sinusoid_coefficients(hours[finite], centroid[finite], period)
             return float(fitted @ direction)
 
-        amplitude_old = 0.0
-        measured_old = amplitude_first
-        tried = {amplitude_old: measured_old}
-        amplitude = float(np.clip(measured_old, -band, band))
-        for _ in range(num_iteration):
-            measured_new = measured(amplitude)
-            if not np.isfinite(measured_new):
-                break
-            tried[amplitude] = measured_new
-            if abs(measured_new) < change_min:
-                break
-            # the centroids of a line measure a fraction of the drift removed
-            response = -(measured_new - measured_old) / (amplitude - amplitude_old)
-            if not _response_min <= response <= _response_max:
-                break
-            amplitude_next = float(
-                np.clip(amplitude + measured_new / response, -band, band)
-            )
-            if amplitude_next == amplitude:
-                break
-            amplitude_old, measured_old = amplitude, measured_new
-            amplitude = amplitude_next
-
-        best = min(tried, key=lambda a: abs(tried[a]))
+        best = _secant(
+            measure=measured,
+            measured_first=amplitude_first,
+            limit=band,
+            tolerance=change_min,
+            num_iteration=num_iteration,
+        )
         if best == 0:
             return self
-        return self._with_radiance(_shift_exposures(radiance, best * shape / step))
+        return self._with_shift(best * shape, self.axis_detector_x)
 
     def remove_trend(
         self,
@@ -2144,7 +2547,7 @@ class SpectrographObservation(
         num_iteration: int = 10,
     ) -> "SpectrographObservation":
         """
-        Shift the spectrum of each exposure to remove a trend of the spectrum
+        Move the wavelengths of each exposure to remove a trend of the spectrum
         with time:
         a shift of the line, the same all along the slit,
         which changes in proportion to the time.
@@ -2153,7 +2556,7 @@ class SpectrographObservation(
         the line drifts steadily through a pass.
         In the 24 passes of the quiet Sun, coronal holes and filaments on the
         disk which last 0.7 hours or more,
-        the shift of O V 629.7 angstroms changes by 0.8 to 7.0 kilometers per
+        the shift of O V 629.7 angstroms changes by 0.9 to 7.6 kilometers per
         second from the start to the end of 21 of them,
         while the rotation of the Sun changes it by no more than
         0.6 kilometers per second across their rasters.
@@ -2162,7 +2565,7 @@ class SpectrographObservation(
         as on 1996 April 3 and 2005 October 7,
         so the trend goes with the time and not with the place on the Sun,
         which shows that it is instrumental,
-        and the line also changes by 1.9 kilometers per second through the
+        and the line also changes by 2.0 kilometers per second through the
         five hours of the sequence of 1997 April 23,
         which moves the slit less than 50 arcseconds.
 
@@ -2173,9 +2576,9 @@ class SpectrographObservation(
         the trend is the slope in time of the plane fitted to the median
         centroid of the line within `velocity_band` of zero in the bright
         pixels of each block of exposures and rows,
-        and each exposure is shifted by it, zero at the middle of the
-        exposures weighted by their radiance in the band,
-        so that the mean profile of the line does not move.
+        and the wavelengths of each exposure are moved by it,
+        zero at the middle of the exposures weighted by their radiance in the
+        band, so that the mean profile of the line does not move.
         The median of each exposure would follow a bright feature of the Sun
         as the slit steps across it.
         In the 24 passes of the quiet Sun, coronal holes and filaments on the
@@ -2185,17 +2588,18 @@ class SpectrographObservation(
         against 2.9 for straight lines through the medians of the exposures,
         and by 3.1 against 4.3 in the 8 of them whose slit has 41 to 54 rows.
         The trend removed is the one which leaves none in the centroids of
-        the spectra once they are shifted by it,
+        the spectra once it is removed,
         found by the secant method, which stops as that of
         :meth:`remove_tilt` does,
-        going no further than a change of twice `velocity_band` from the
-        first exposure measured to the last.
+        going no further than a change of twice `velocity_band` across the
+        exposures measured.
         Any other change of the line with time, such as the periodic drift,
         is kept, so remove that first,
         to keep it out of the straight line.
 
-        If the exposures whose centroids are measured span less than
-        `span_min`,
+        If the runs of exposures with a block with enough bright pixels span
+        less than `span_min`, from the middle of the first exposure of the
+        first run to the middle of the last exposure of the last run,
         or the mean profile has no peak within the band,
         or the blocks with enough bright pixels lie in fewer than two runs of
         exposures,
@@ -2221,24 +2625,24 @@ class SpectrographObservation(
         as the shift of a transition-region line changes with the distance
         from the center of the disk.
 
-        The radiance of each column is shared between the two columns it
-        overlaps once shifted, which keeps the total radiance of each
-        exposure but adds as much as a quarter of a column squared to the
-        variance of a line.
-        Next to a column with no data or the end of the spectrum,
-        a column takes all of its radiance from the column it overlaps more,
-        or has no data if that is the one with none,
-        so shifting the spectra again, as the other corrections do,
-        takes no more columns from their ends.
-        The trend removed is not recorded,
-        and the spectra of the exposures no longer lie where the wavelengths
-        of the files, plus :attr:`shift_wavelength`, put them.
+        The radiances are not resampled,
+        which would add as much as a quarter of a column squared to the
+        variance of a line each time:
+        the wavelengths of each exposure are moved by the trend instead,
+        and :attr:`shift_wavelength` records the move along the exposures,
+        so the wavelengths then differ from one exposure to the next.
+        Resample the spectra onto one set of wavelengths with
+        :meth:`regrid_wavelength`, once, after the other corrections,
+        for what needs every pixel on the same columns,
+        such as a centroid within a band cut at fixed velocities,
+        which a column would otherwise cross the edge of from one pixel to
+        the next.
 
         Parameters
         ----------
         span_min
-            The least time from the middle of the first exposure whose
-            centroid is measured to the middle of the last.
+            The least time spanned by the runs of exposures with a block
+            with enough bright pixels.
         velocity_band
             The half width of the band around zero velocity
             over which the centroid of the line is found.
@@ -2254,25 +2658,20 @@ class SpectrographObservation(
             The most times the trend is measured again, after it is first
             measured as the spectra are.
         """
-        radiance = self._radiance_aligned()
         band = float(typing.cast(float, velocity_band.to_value(u.km / u.s)))
 
         # The trend is measured on the band alone, with as many columns on
         # each side as the largest shift the search can make.
-        measurement = self._band(radiance, band)
+        measurement = self._band(band)
         if measurement is None:
             return self
-        cube, velocity_cube, in_band, step = measurement
 
         # the exposures take the place of the rows of the slit
-        result = _remove_line(
-            radiance=np.swapaxes(radiance, 0, 1),
-            cube=np.swapaxes(cube, 0, 1),
-            velocity=velocity_cube,
-            in_band=in_band,
-            step=step,
+        shift = _remove_line(
+            band=measurement,
+            along_exposures=True,
             coordinate=self._hours(),
-            other=np.arange(radiance.shape[1], dtype=float),
+            other=np.arange(measurement.cube.shape[1], dtype=float),
             span_min=float(typing.cast(float, span_min.to_value(u.hr))),
             velocity_band=band,
             fraction_bright=fraction_bright,
@@ -2280,9 +2679,9 @@ class SpectrographObservation(
             tolerance=float(typing.cast(float, tolerance.to_value(u.km / u.s))),
             num_iteration=num_iteration,
         )
-        if result is None:
+        if shift is None:
             return self
-        return self._with_radiance(np.swapaxes(result, 0, 1))
+        return self._with_shift(shift, self.axis_detector_x)
 
     def show(
         self,
@@ -2302,6 +2701,9 @@ class SpectrographObservation(
         as :meth:`iris.sg.SpectrographObservation.show` does.
 
         Columns which an exposure did not read out are shown as zero.
+        Spectra whose wavelengths :meth:`remove_drift`, :meth:`remove_trend`,
+        or :meth:`remove_tilt` moved are shown resampled onto one set of
+        wavelengths, as :meth:`regrid_wavelength` resamples them.
 
         Parameters
         ----------
@@ -2336,6 +2738,19 @@ class SpectrographObservation(
             as in a sequence which is a series in time rather than a raster,
             or moved along itself.
         """
+        regridded = self.regrid_wavelength()
+        if regridded is not self:
+            return regridded.show(
+                ax=ax,
+                cax=cax,
+                norm=norm,
+                vmin=vmin,
+                vmax=vmax,
+                velocity_min=velocity_min,
+                velocity_max=velocity_max,
+                cbar_fraction=cbar_fraction,
+            )
+
         axis_wavelength = self.axis_wavelength
         axis_x = self.axis_detector_x
         axis_y = self.axis_detector_y
