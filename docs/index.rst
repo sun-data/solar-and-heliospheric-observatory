@@ -67,6 +67,14 @@ and the pairs of blue and red spots are explosive events.
     )
     ax.set_ylim(-160, 170);
 
+Tutorials
+=========
+
+.. toctree::
+    :maxdepth: 1
+
+    tutorials/drift_trend_tilt
+
 References
 ==========
 
