@@ -179,7 +179,7 @@ in a movie made with :func:`named_arrays.plt.pcolormovie`.
 
     limit = 10 * u.km / u.s
 
-    fig, ax = plt.subplots(figsize=(5.5, 6.2), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(5.5, 6.2), layout="compressed")
     ax.set_aspect("equal")
     ax.set_facecolor("lightgray")
     ax.set_xlabel("solar $x$ (arcsec)")
@@ -193,6 +193,21 @@ in a movie made with :func:`named_arrays.plt.pcolormovie`.
         location="top",
         label="Doppler velocity (km/s)",
     )
+
+    # Lay the figure out once, around the first Dopplergram,
+    # and keep that layout for every frame, so that the frames do not move.
+    na.plt.pcolormesh(
+        obs.inputs.position.x,
+        obs.inputs.position.y,
+        C=dopplergrams["as observed"],
+        ax=ax,
+        cmap="RdBu_r",
+        vmin=-limit,
+        vmax=+limit,
+    )
+    fig.draw_without_rendering()
+    fig.set_layout_engine("none")
+
     movie = na.plt.pcolormovie(
         na.ScalarArray(np.array(list(dopplergrams)), axes="step"),
         obs.inputs.position.x,
