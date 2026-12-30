@@ -14,8 +14,14 @@ import soho
 import named_arrays as na
 from soho.sumer._spectrograph import _window, _extent, _vertices
 from soho.sumer._spectrograph import _centroid, _unit_radiance
-from soho.sumer._spectrograph import _shift_rows, _centroids_rows, _slope
-from soho.sumer._spectrograph import _fill_dead_columns
+from soho.sumer._spectrograph import _shift_pixels, _shift_spectra, _columns_after
+from soho.sumer._spectrograph import _centroids_rows
+from soho.sumer._spectrograph import _centroids_pixels, _centroids_blocks
+from soho.sumer._spectrograph import _runs, _middles, _slope_plane, _num_block
+from soho.sumer._spectrograph import _design_plane, _fit_robust, _slope_blocks
+from soho.sumer._spectrograph import _secant, _fill_dead_columns
+from soho.sumer._spectrograph import _centroids_exposures
+from soho.sumer._spectrograph import _sinusoid, _sinusoid_coefficients
 
 _wavelength = 629.73 * u.AA
 """The wavelength of O V."""
@@ -342,27 +348,66 @@ def _columns(radiance: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.parametrize("shift", [0, 0.3, -1.5, 2, -0.75])
-def test_shift_rows(shift: float):
-    """A row moves toward the start of the spectrum, and keeps its radiance."""
+def test_shift_pixels(shift: float):
+    """
+    A row of the slit, or an exposure, moves toward the start of the spectrum,
+    and keeps its radiance.
+    """
     radiance = _lines(np.array([0.0, 1.0]))
-    result = _shift_rows(radiance, np.array([shift, 0]))
+    result = _shift_pixels(radiance, np.array([shift, 0])[np.newaxis, :])
     assert np.allclose(_columns(result)[:, 0], -shift)
     assert np.allclose(np.nansum(result, axis=~0), np.nansum(radiance, axis=~0))
     assert np.array_equal(result[:, 1], radiance[:, 1])
+    along = _shift_pixels(radiance, np.array([shift, 0, 0])[:, np.newaxis])
+    assert np.allclose(_columns(along)[0], -shift + np.array([0, 1]))
+    assert np.array_equal(along[1:], radiance[1:])
 
 
-def test_shift_rows_ends():
-    """A column which takes radiance from beyond the spectrum, or from a column
-    with no data, has no data."""
+def test_shift_pixels_each():
+    """Each pixel moves by its own shift, as interpolating it alone would."""
+    rng = np.random.default_rng(1)
+    radiance = rng.random((4, 5, 20))
+    radiance[..., 7] = np.nan
+    shift = rng.uniform(-3, 3, (4, 5))
+    shift[1, 1] = -25
+    result = _shift_pixels(radiance, shift)
+    column = np.arange(20)
+    for i in range(4):
+        for j in range(5):
+            expected = np.interp(column + shift[i, j], column, radiance[i, j])
+            outside = (column + shift[i, j] < 0) | (column + shift[i, j] > 19)
+            expected[outside] = np.nan
+            assert np.allclose(result[i, j], expected, equal_nan=True)
+
+
+def test_shift_pixels_ends():
+    """
+    A column which takes radiance from beyond the spectrum, or from a column
+    with no data, has no data, and a whole number of columns takes nothing
+    from the next one.
+    """
     radiance = _lines(np.array([0.0]))
     radiance[:, :, 20] = np.nan
-    result = _shift_rows(radiance, np.array([0.5]))
-    assert np.all(np.isnan(result[:, :, [19, 20, ~0]]))
-    assert np.all(np.isfinite(result[:, :, [18, 21, ~1]]))
-    # a whole number of columns takes nothing from the next one
-    whole = _shift_rows(radiance, np.array([1.0]))
+    small = _shift_pixels(radiance, np.array([[0.3]]))
+    assert np.all(np.isnan(small[:, :, [19, 20, ~0]]))
+    assert np.all(np.isfinite(small[:, :, [0, 18, 21, ~1]]))
+    back = _shift_pixels(radiance, np.array([[-0.3]]))
+    assert np.all(np.isnan(back[:, :, [0, 20, 21]]))
+    assert np.all(np.isfinite(back[:, :, [1, 19, 22, ~0]]))
+    whole = _shift_pixels(radiance, np.array([[1.0]]))
     assert np.all(np.isnan(whole[:, :, [19, ~0]]))
-    assert np.all(np.isfinite(whole[:, :, [18, 20, ~1]]))
+    assert np.array_equal(whole[:, :, 20], radiance[:, :, 21])
+    assert np.array_equal(whole[:, :, :19], radiance[:, :, 1:20])
+
+
+def test_columns_after():
+    """Each column takes the one some columns after it, or none beyond the ends."""
+    radiance = np.arange(5.0)[np.newaxis]
+    after = _columns_after(radiance, 2)
+    assert np.array_equal(after, [[2, 3, 4, np.nan, np.nan]], equal_nan=True)
+    before = _columns_after(radiance, -1)
+    assert np.array_equal(before, [[np.nan, 0, 1, 2, 3]], equal_nan=True)
+    assert np.all(np.isnan(_columns_after(radiance, 5)))
 
 
 def test_centroids_rows():
@@ -389,6 +434,74 @@ def test_centroids_rows():
     assert np.all(np.isnan(none))
 
 
+def test_centroids_pixels():
+    """
+    The centroid of each bright pixel, and none in the faint pixels or in
+    those without data over the whole band.
+    """
+    step = 10
+    radiance = _lines(np.array([0, 0.5, -1]), num_exposure=4)
+    velocity = step * (np.arange(radiance.shape[~0]) - radiance.shape[~0] // 2)
+    radiance[0, 1] = 0.01 * radiance[0, 1]
+    radiance[1, 2, 20] = np.nan
+    result = _centroids_pixels(
+        radiance=radiance,
+        velocity=velocity,
+        velocity_band=100,
+        fraction_bright=0.2,
+    )
+    assert result.shape == radiance.shape[:2]
+    assert np.isnan(result[0, 1])
+    assert np.isnan(result[1, 2])
+    measured = np.isfinite(result)
+    assert np.count_nonzero(measured) == result.size - 2
+    expected = np.broadcast_to(step * np.array([0, 0.5, -1]), result.shape)
+    assert np.allclose(result[measured], expected[measured], atol=0.01)
+    none = _centroids_pixels(np.full_like(radiance, np.nan), velocity, 100, 0.2)
+    assert np.all(np.isnan(none))
+
+
+def test_runs():
+    """Runs of nearly equal length, some empty if there are too few elements."""
+    assert [run.tolist() for run in _runs(5, 2)] == [[0, 1, 2], [3, 4]]
+    assert [run.size for run in _runs(2, 3)] == [1, 1, 0]
+
+
+def test_middles():
+    """The mean coordinate of each run, and none for an empty run."""
+    result = _middles(np.array([0, 1, 2, 10.0]), 2)
+    assert np.allclose(result, [0.5, 6])
+    assert np.isnan(_middles(np.array([1.0]), 2)[1])
+
+
+def test_centroids_blocks():
+    """
+    The median centroid of the bright pixels of each block of exposures and
+    rows, and none in a block with too few.
+    """
+    step = 10
+    centers = np.array([0, 0.5, -1, 0.2])
+    shifts = np.array([0, 0.25, 0.5, 0.75])
+    radiance = _lines(np.repeat(centers, 3), num_exposure=8)
+    radiance = _shift_pixels(radiance, np.repeat(shifts, 2)[:, np.newaxis])
+    velocity = step * (np.arange(radiance.shape[~0]) - radiance.shape[~0] // 2)
+    radiance[6:, 9:] = np.nan
+    # a band wide enough that it cuts off none of the line
+    result = _centroids_blocks(
+        radiance=radiance,
+        velocity=velocity,
+        velocity_band=150,
+        fraction_bright=0.2,
+        num_min=5,
+        num_block=4,
+    )
+    expected = step * (centers[np.newaxis, :] - shifts[:, np.newaxis])
+    assert np.isnan(result[3, 3])
+    measured = np.isfinite(result)
+    assert np.count_nonzero(measured) == result.size - 1
+    assert np.allclose(result[measured], expected[measured], atol=0.01)
+
+
 def test_fill_dead_columns():
     """
     A column with no data in any pixel is filled between its neighbours.
@@ -408,13 +521,142 @@ def test_fill_dead_columns():
     assert np.all(np.isnan(_fill_dead_columns(np.full((2, 2, 3), np.nan))))
 
 
-def test_slope():
-    """A straight line through points, with one far from it left out."""
-    x = np.arange(20, dtype=float)
-    y = 0.5 * x + 3
-    y[7] = 100
-    assert np.isclose(_slope(x, y), 0.5)
-    assert np.isclose(_slope(x[:2], y[:2]), 0.5)
+def test_slope_plane():
+    """
+    The slope along each coordinate of a plane through points,
+    with one far from it left out, and those without values.
+    """
+    x, y = np.meshgrid(np.arange(8.0), np.arange(6.0), indexing="ij")
+    x = x.ravel()
+    y = y.ravel()
+    z = 0.5 * x - 2 * y + 3
+    z[7] = 100
+    z[11] = np.nan
+    assert np.isclose(_slope_plane(x, y, z), 0.5)
+    assert np.isclose(_slope_plane(y, x, z), -2)
+
+
+def test_slope_plane_line():
+    """
+    The slope of a straight line where the points lie at one value of the
+    other coordinate, and none where they lie at one value of the coordinate,
+    or on one straight line which crosses both coordinates.
+    """
+    x = np.arange(5.0)
+    assert np.isclose(_slope_plane(x, np.zeros_like(x), 2 * x + 1), 2)
+    assert np.isclose(_slope_plane(x[:2], np.zeros(2), 2 * x[:2] + 1), 2)
+    assert np.isnan(_slope_plane(np.ones(4), x[:4], x[:4]))
+    assert np.isnan(_slope_plane(x, x, 2 * x))
+    assert np.isnan(_slope_plane(x, x, np.full_like(x, np.nan)))
+
+
+def test_design_plane():
+    """A plane, a straight line where the other coordinate is the same, or none."""
+    x = np.arange(4.0)
+    plane = _design_plane(x, np.square(x[::-1]))
+    assert plane is not None and plane.shape == (4, 3)
+    line = _design_plane(x, np.zeros(4))
+    assert line is not None and line.shape == (4, 2)
+    assert _design_plane(x, x) is None
+    assert _design_plane(np.ones(4), x) is None
+
+
+def test_fit_robust():
+    """A straight line fitted again without a point far from it, if enough are left."""
+    x = np.arange(10.0)
+    design = np.stack([np.ones_like(x), x], axis=~0)
+    values = 2 * x + 1
+    values[3] = 100
+
+    def always(kept: np.ndarray) -> bool:
+        """Any points kept are enough."""
+        return True
+
+    def never(kept: np.ndarray) -> bool:
+        """No points kept are enough."""
+        return False
+
+    coefficients, kept = _fit_robust(design, values, always)
+    assert np.allclose(coefficients, [1, 2])
+    assert not kept[3]
+    assert np.count_nonzero(kept) == 9
+    coefficients, kept = _fit_robust(design, values, never)
+    assert not np.allclose(coefficients, [1, 2])
+    assert np.all(kept)
+
+
+def test_slope_blocks():
+    """
+    The slope along either coordinate of the plane through the blocks, at the
+    middle of each, and none from two blocks on one diagonal.
+    """
+    coordinate = np.arange(16.0)
+    other = 0.5 * np.arange(8.0)
+    middles_other, middles = np.meshgrid(
+        _middles(other, 4),
+        _middles(coordinate, 4),
+        indexing="ij",
+    )
+    centroid = 3 * middles - 2 * middles_other
+    assert np.isclose(_slope_blocks(centroid, coordinate, other), 3)
+    assert np.isclose(_slope_blocks(centroid.T, other, coordinate), -2)
+    diagonal = np.full((4, 4), np.nan)
+    diagonal[0, 0] = 0
+    diagonal[3, 3] = 7
+    assert np.isnan(_slope_blocks(diagonal, coordinate, other))
+
+
+def test_secant():
+    """
+    The shift which measures least, found by the secant method within its
+    limit, and none if nothing is measured to begin with.
+    """
+
+    def measure(size: float) -> float:
+        """A third of what is left of a shift of 6 once a shift of a size is removed."""
+        return (6 - size) / 3
+
+    assert np.isclose(_secant(measure, measure(0), 100, 1e-6, 10), 6)
+    assert np.isclose(_secant(measure, measure(0), 4, 1e-6, 10), 4)
+    # nothing measured to begin with stops the search, with no tolerance too
+    assert _secant(measure, 0.0, 100, 0, 10) == 0
+
+
+def test_centroids_exposures():
+    """The median centroid of the bright pixels of each exposure."""
+    step = 10
+    rows = _lines(np.array([0, 0.5, -1, 0.2]), num_exposure=12)
+    radiance = np.swapaxes(rows, 0, 1).copy()
+    velocity = step * (np.arange(radiance.shape[~0]) - radiance.shape[~0] // 2)
+    # a faint exposure has too few bright pixels for its median
+    radiance[3, :9] = np.nan
+    result = _centroids_exposures(
+        radiance=radiance,
+        velocity=velocity,
+        velocity_band=100,
+        fraction_bright=0.2,
+        num_min=5,
+    )
+    assert np.allclose(result[:3], step * np.array([0, 0.5, -1]), atol=0.01)
+    assert np.isnan(result[3])
+
+
+def test_sinusoid():
+    """
+    The period and the sinusoid which, with a straight line, fit some points,
+    with one far from them left out.
+    """
+    time = np.linspace(0, 8, 200)
+    phase = 2 * np.pi * time / 2.1
+    values = 0.3 * time - 1 + 1.5 * np.cos(phase) - 0.5 * np.sin(phase)
+    values[17] = 100
+    periods = np.linspace(1.75, 2.5, 76)
+    period, coefficients = _sinusoid(time, values, periods)
+    assert np.isclose(period, 2.1)
+    assert np.allclose(coefficients, [1.5, -0.5])
+    # too few points to leave any out
+    few = _sinusoid_coefficients(time[:5], values[:5], 2.1)
+    assert np.allclose(few, [1.5, -0.5])
 
 
 class TestSpectrographObservation:
@@ -719,7 +961,7 @@ class TestSpectrographObservation:
         radiance = result._radiance_aligned()
         rows = np.arange(radiance.shape[1], dtype=float)
         tilt = 2 * (rows - rows.mean()) / (rows.size - 1)
-        tilted = result._with_radiance(_shift_rows(radiance, tilt))
+        tilted = result._with_radiance(_shift_spectra(radiance, tilt[np.newaxis, :]))
         edges = result.inputs.wavelength.ndarray_aligned((result.axis_wavelength,))
         middles = (edges[1:] + edges[:-1]) / 2
         velocity = middles.to_value(
@@ -729,34 +971,72 @@ class TestSpectrographObservation:
         return result, tilted, velocity
 
     @staticmethod
-    def _centroids(
-        observation: soho.sumer.SpectrographObservation,
-        velocity: np.ndarray,
-    ) -> np.ndarray:
-        """The median centroid of each row within 40 km/s, in km/s."""
+    def _centroids(observation: soho.sumer.SpectrographObservation) -> np.ndarray:
+        """
+        The median centroid of each row within 40 km/s, in km/s,
+        on the columns the methods measure on.
+        """
+        band = observation._band(40)
+        assert band is not None
         return _centroids_rows(
-            radiance=_fill_dead_columns(observation._radiance_aligned()),
-            velocity=velocity,
+            radiance=band.aligned(),
+            velocity=band.velocity,
             velocity_band=40,
             fraction_bright=0.2,
             num_min=10,
         )
 
+    @staticmethod
+    def _change_plane(
+        observation: soho.sumer.SpectrographObservation,
+        along_slit: bool,
+        shift: float | np.ndarray = 0,
+    ) -> float:
+        """
+        The change of the plane through the median centroids within 40 km/s
+        of the blocks, as the methods measure it, from one end of the slit to
+        the other, or from the first exposure to the last, km/s,
+        with the line of each pixel moved toward the blue by a shift, km/s,
+        on the columns the methods measure the observation on.
+        """
+        band = observation._band(40)
+        assert band is not None
+        radiance = band.aligned(shift)
+        hours = observation._hours()
+        rows = np.arange(radiance.shape[1], dtype=float)
+        coordinate, other = rows, hours
+        if not along_slit:
+            radiance = np.swapaxes(radiance, 0, 1)
+            coordinate, other = hours, rows
+        centroid = _centroids_blocks(
+            radiance=radiance,
+            velocity=band.velocity,
+            velocity_band=40,
+            fraction_bright=0.2,
+            num_min=10,
+            num_block=_num_block,
+        )
+        return _slope_blocks(centroid, coordinate, other) * float(np.ptp(coordinate))
+
     @classmethod
     def _change(
         cls,
         observation: soho.sumer.SpectrographObservation,
-        velocity: np.ndarray,
+        shift: float | np.ndarray = 0,
     ) -> float:
-        """The change of the centroid from one end of the slit to the other, km/s."""
-        centroid = cls._centroids(observation, velocity)
-        rows = np.arange(centroid.size, dtype=float)
-        finite = np.isfinite(centroid)
-        return _slope(rows[finite], centroid[finite]) * (rows.size - 1)
+        """
+        The change of the centroid from one end of the slit to the other, km/s,
+        with the line of each pixel moved toward the blue by a shift, km/s.
+        """
+        return cls._change_plane(observation, along_slit=True, shift=shift)
 
     @staticmethod
     def _zero(observation: soho.sumer.SpectrographObservation) -> u.Quantity:
-        """The centroid of the mean profile, which from_level1 puts at zero, km/s."""
+        """
+        The centroid of the mean profile, which from_level1 puts at zero, km/s,
+        with every pixel on one set of wavelengths.
+        """
+        observation = observation.regrid_wavelength()
         wavelength = _centroid(
             radiance=observation.outputs,
             wavelengths=observation.inputs.wavelength,
@@ -765,20 +1045,63 @@ class TestSpectrographObservation:
         )
         return wavelength.to(u.km / u.s, equivalencies=u.doppler_optical(_wavelength))
 
+    @staticmethod
+    def _moved(
+        before: soho.sumer.SpectrographObservation,
+        after: soho.sumer.SpectrographObservation,
+    ) -> np.ndarray:
+        """
+        How far the line of each pixel was moved toward the blue from one
+        observation to another, along the exposures and the slit, in km/s.
+        """
+        moved = na.as_named_array(after.shift_wavelength) - before.shift_wavelength
+        moved = moved.ndarray_aligned((after.axis_detector_x, after.axis_detector_y))
+        # the optical Doppler velocity changes in proportion to the wavelength
+        velocity = (_wavelength + moved).to_value(
+            u.km / u.s,
+            equivalencies=u.doppler_optical(_wavelength),
+        )
+        return np.asarray(velocity)
+
+    @staticmethod
+    def _files(observation: soho.sumer.SpectrographObservation) -> na.AbstractScalar:
+        """
+        The wavelengths of the files of each pixel, in angstroms,
+        from the mean of the wavelengths of its corners.
+        """
+        axes = (observation.axis_detector_x, observation.axis_detector_y)
+        wavelength = observation.inputs.wavelength.cell_centers(axes)
+        return (wavelength + observation.shift_wavelength).to(u.AA)
+
     def test_remove_tilt(self, path_test: pathlib.Path):
-        """A tilt put into the spectra is taken out, and the zero stays."""
+        """
+        A tilt put into the spectra is taken out by moving the wavelengths of
+        each row, and the zero stays.
+        """
         result, tilted, velocity = self._tilted(path_test)
         # the band leaves out the wings of the line, so the tilt measures
         # much less than it is
-        change = self._change(tilted, velocity) - self._change(result, velocity)
+        change = self._change(tilted) - self._change(result)
         assert abs(change) > 3
         removed = tilted.remove_tilt()
-        assert abs(self._change(removed, velocity)) < 0.05
+        # what is left, measured as the method measures it,
+        # with the moves it recorded
+        assert abs(self._change(tilted, self._moved(tilted, removed))) < 0.05
         assert abs(self._zero(removed) - self._zero(tilted)) < 0.05 * u.km / u.s
-        assert removed.inputs is tilted.inputs
-        # all of the tilt put in is taken out, not only what the band measures
-        expected = self._centroids(result.remove_tilt(), velocity)
-        difference = self._centroids(removed, velocity) - expected
+        # the radiances are not resampled, and the wavelengths of the files
+        # stay where they were
+        assert removed.outputs is tilted.outputs
+        axis_y = removed.axis_detector_y
+        assert set(na.as_named_array(removed.shift_wavelength).shape) == {axis_y}
+        files = self._files(removed) - self._files(tilted)
+        assert np.max(np.abs(files.ndarray)) < 1e-9 * u.AA
+        # all of the tilt put in is taken out, not only what the band measures,
+        # but for a constant, since each keeps the zero of its own mean
+        # profile, and the tilt put in is zero at the middle row rather than
+        # at the middle of the rows weighted by radiance
+        expected = self._centroids(result.remove_tilt())
+        difference = self._centroids(removed) - expected
+        difference = difference - np.nanmedian(difference)
         assert np.sqrt(np.nanmean(np.square(difference))) < 0.5
 
     def test_remove_tilt_dead_column(self, path_test: pathlib.Path):
@@ -790,14 +1113,10 @@ class TestSpectrographObservation:
         dead = tilted._with_radiance(radiance)
         removed = dead.remove_tilt()
         assert removed is not dead
-        # the same tilt is found as without the dead column, so the spectra
-        # agree away from it
-        expected = tilted.remove_tilt()._radiance_aligned()
-        away = np.abs(np.arange(velocity.size) - column) > 2
-        difference = removed._radiance_aligned()[..., away] - expected[..., away]
-        scale = np.nanmax(expected)
-        assert np.nanmedian(np.abs(difference)) < 1e-3 * scale
-        assert np.nanmax(np.abs(difference)) < 3e-2 * scale
+        # the same tilt is found as without the dead column
+        expected = self._moved(tilted, tilted.remove_tilt())
+        difference = self._moved(dead, removed) - expected
+        assert np.max(np.abs(difference)) < 0.3
 
     def test_remove_tilt_tolerance(self, path_test: pathlib.Path):
         """A tilt within the tolerance to begin with is left alone."""
@@ -809,7 +1128,7 @@ class TestSpectrographObservation:
         result, tilted, velocity = self._tilted(path_test)
         radiance = tilted._radiance_aligned()
         away = np.full(radiance.shape[1], -12.0)
-        moved = tilted._with_radiance(_shift_rows(radiance, away))
+        moved = tilted._with_radiance(_shift_spectra(radiance, away[np.newaxis, :]))
         assert moved.remove_tilt() is moved
 
     @pytest.mark.parametrize("case", ["no column", "no data"])
@@ -832,11 +1151,10 @@ class TestSpectrographObservation:
         noise = np.abs(1 + 0.3 * rng.standard_normal(radiance.shape))
         noise = np.where(np.isfinite(radiance), noise, np.nan)
         noisy = tilted._with_radiance(noise)
-        removed = noisy.remove_tilt()._radiance_aligned()
-        # a change of twice the band, 80 km/s, from one end of the slit to the
-        # other moves either end by less than four columns
-        lost = np.mean(np.isnan(removed)) - np.mean(np.isnan(noise))
-        assert lost < 4 / radiance.shape[~0]
+        removed = noisy.remove_tilt()
+        # no more than a change of twice the band, 80 km/s, from one end of
+        # the slit to the other, where every row is measured
+        assert np.ptp(self._moved(noisy, removed)) < 80 + 1e-6
 
     @pytest.mark.parametrize(
         argnames="slopes,same",
@@ -865,19 +1183,25 @@ class TestSpectrographObservation:
         result, tilted, velocity = self._tilted(path_test)
         calls = []
 
-        def centroids_rows(
+        def centroids_blocks(
             radiance: np.ndarray,
             velocity: np.ndarray,
             velocity_band: float,
             fraction_bright: float,
             num_min: int,
+            num_block: int,
         ) -> np.ndarray:
             """Centroids with the next of the given tilts, in km/s per row."""
-            rows = np.arange(radiance.shape[1], dtype=float)
+            rows = _middles(np.arange(radiance.shape[1], dtype=float), num_block)
             calls.append(radiance.shape)
-            return slopes[len(calls) - 1] * rows
+            middles = np.broadcast_to(rows, (num_block, num_block))
+            return slopes[len(calls) - 1] * middles
 
-        monkeypatch.setattr(soho.sumer._spectrograph, "_centroids_rows", centroids_rows)
+        monkeypatch.setattr(
+            soho.sumer._spectrograph,
+            "_centroids_blocks",
+            centroids_blocks,
+        )
         removed = tilted.remove_tilt()
         assert len(calls) == 2
         assert (removed is tilted) == same
@@ -890,6 +1214,417 @@ class TestSpectrographObservation:
             order=2,
         )
         assert result.remove_tilt(num_min=10_000) is result
+
+    def test_hours(self, path_test: pathlib.Path):
+        """The middle of each exposure, in hours from the middle of the first."""
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path_test,
+            wavelength=_wavelength,
+            order=2,
+        )
+        hours = result._hours()
+        assert hours.shape == (result.outputs.shape[result.axis_detector_x],)
+        assert hours[0] == 0
+        assert np.all(np.diff(hours) > 0)
+        # the 76 exposures of the pass take about 22 minutes
+        assert 0.3 < hours[~0] < 0.4
+        # the middle of each exposure is its start plus half of its exposure
+        # time, so an hour's gap before the sixth exposure moves the middles
+        # of the exposures after it by an hour, and no others
+        axis_x = result.axis_detector_x
+        time = result.inputs.time
+        index = np.arange(time.shape[axis_x])
+        gap = time.ndarray + np.where(index >= 5, 1, 0) * u.hr
+        gapped = dataclasses.replace(
+            result,
+            inputs=dataclasses.replace(
+                result.inputs,
+                time=na.ScalarArray(gap, axes=axis_x),
+            ),
+        )
+        hours_gapped = gapped._hours()
+        assert np.allclose(hours_gapped[:5], hours[:5])
+        assert np.allclose(hours_gapped[5:], hours[5:] + 1)
+
+    @staticmethod
+    def _spread(
+        path: pathlib.Path,
+        hours: float,
+    ) -> tuple[soho.sumer.SpectrographObservation, np.ndarray]:
+        """
+        The test observation with its exposures spread evenly over some
+        hours, and the velocity of the middle of each column.
+        """
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path,
+            wavelength=_wavelength,
+            order=2,
+        ).trim_slit()
+        axis_x = result.axis_detector_x
+        time = result.inputs.time
+        num = time.shape[axis_x]
+        vertices = time.ndarray[0] + np.linspace(0, hours, num) * u.hr
+        time = na.ScalarArray(vertices, axes=axis_x)
+        result = dataclasses.replace(
+            result,
+            inputs=dataclasses.replace(result.inputs, time=time),
+        )
+        edges = result.inputs.wavelength.ndarray_aligned((result.axis_wavelength,))
+        middles = (edges[1:] + edges[:-1]) / 2
+        velocity = middles.to_value(
+            u.km / u.s,
+            equivalencies=u.doppler_optical(_wavelength),
+        )
+        return result, velocity
+
+    @classmethod
+    def _drifted(
+        cls,
+        path: pathlib.Path,
+    ) -> tuple[
+        soho.sumer.SpectrographObservation,
+        soho.sumer.SpectrographObservation,
+        np.ndarray,
+    ]:
+        """
+        The test observation with its exposures spread over six hours,
+        the same with a drift of half a column, about 5 km/s, put in as a
+        sinusoid of two hours, and the velocity of the middle of each column.
+        """
+        result, velocity = cls._spread(path, 6)
+        drift = 0.5 * np.sin(2 * np.pi * result._hours() / 2 + 0.3)
+        radiance = _shift_spectra(result._radiance_aligned(), drift[:, np.newaxis])
+        return result, result._with_radiance(radiance), velocity
+
+    @staticmethod
+    def _centroids_drift(
+        observation: soho.sumer.SpectrographObservation,
+        shift: float | np.ndarray = 0,
+    ) -> np.ndarray:
+        """
+        The median centroid of each exposure within 40 km/s, in km/s,
+        with the line of each pixel moved toward the blue by a shift, km/s,
+        on the columns the methods measure the observation on.
+        """
+        band = observation._band(40)
+        assert band is not None
+        return _centroids_exposures(
+            radiance=band.aligned(shift),
+            velocity=band.velocity,
+            velocity_band=40,
+            fraction_bright=0.2,
+            num_min=10,
+        )
+
+    @classmethod
+    def _amplitude(
+        cls,
+        observation: soho.sumer.SpectrographObservation,
+        shift: float | np.ndarray = 0,
+    ) -> float:
+        """
+        The amplitude of a sinusoid of two hours in the centroids, in km/s,
+        with the line of each pixel moved toward the blue by a shift, km/s.
+        """
+        centroid = cls._centroids_drift(observation, shift)
+        hours = observation._hours()
+        finite = np.isfinite(centroid)
+        coefficients = _sinusoid_coefficients(hours[finite], centroid[finite], 2)
+        return float(np.hypot(*coefficients))
+
+    def test_remove_drift(self, path_test: pathlib.Path):
+        """A drift put into the spectra is taken out, and the zero stays."""
+        result, drifted, velocity = self._drifted(path_test)
+        # the band leaves out the wings of the line, so the drift measures
+        # less than it is
+        assert self._amplitude(drifted) > 1
+        removed = drifted.remove_drift()
+        # what is left, measured as the method measures it,
+        # with the moves it recorded
+        assert self._amplitude(drifted, self._moved(drifted, removed)) < 0.05
+        assert abs(self._zero(removed) - self._zero(drifted)) < 0.05 * u.km / u.s
+        assert removed.outputs is drifted.outputs
+        axis_x = removed.axis_detector_x
+        assert set(na.as_named_array(removed.shift_wavelength).shape) == {axis_x}
+        # all of the drift put in is taken out, not only what the band measures
+        expected = self._centroids_drift(result)
+        difference = self._centroids_drift(removed) - expected
+        assert np.sqrt(np.nanmean(np.square(difference))) < 0.5
+
+    def test_remove_drift_short(self, path_test: pathlib.Path):
+        """Exposures which span less than `span_min` are left alone."""
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path_test,
+            wavelength=_wavelength,
+            order=2,
+        )
+        assert result.remove_drift() is result
+
+    def test_remove_drift_edge(self, path_test: pathlib.Path):
+        """
+        A drift whose period which fits best is the shortest or the longest
+        tried is left alone, since the periods tried do not bound it.
+        """
+        result, drifted, velocity = self._drifted(path_test)
+        assert drifted.remove_drift() is not drifted
+        assert drifted.remove_drift(period_min=2.3 * u.hr) is drifted
+        assert drifted.remove_drift(period_max=1.8 * u.hr) is drifted
+
+    def test_remove_drift_tolerance(self, path_test: pathlib.Path):
+        """A drift within the tolerance to begin with is left alone."""
+        result, drifted, velocity = self._drifted(path_test)
+        assert drifted.remove_drift(tolerance=1000 * u.km / u.s) is drifted
+
+    def test_remove_drift_no_line(self, path_test: pathlib.Path):
+        """A line far from zero velocity makes no peak in the band."""
+        result, drifted, velocity = self._drifted(path_test)
+        radiance = drifted._radiance_aligned()
+        away = np.full(radiance.shape[0], -12.0)
+        moved = drifted._with_radiance(_shift_spectra(radiance, away[:, np.newaxis]))
+        assert moved.remove_drift() is moved
+
+    @pytest.mark.parametrize("case", ["no column", "no data"])
+    def test_remove_drift_nothing(self, path_test: pathlib.Path, case: str):
+        """With no column in the band, or no data, nothing is shifted."""
+        result, drifted, velocity = self._drifted(path_test)
+        if case == "no column":
+            assert drifted.remove_drift(velocity_band=1e-6 * u.km / u.s) is drifted
+        else:
+            radiance = np.full_like(drifted._radiance_aligned(), np.nan)
+            empty = drifted._with_radiance(radiance)
+            assert empty.remove_drift() is empty
+
+    def test_remove_drift_none(self, path_test: pathlib.Path):
+        """With too few bright pixels in every exposure, nothing is shifted."""
+        result, drifted, velocity = self._drifted(path_test)
+        assert drifted.remove_drift(num_min=10_000) is drifted
+
+    @pytest.mark.parametrize("seed", [13, 20, 23])
+    def test_remove_drift_noise(self, path_test: pathlib.Path, seed: int):
+        """Without a line in the band, the shift stays within its limit."""
+        result, drifted, velocity = self._drifted(path_test)
+        radiance = drifted._radiance_aligned()
+        rng = np.random.default_rng(seed)
+        noise = np.abs(1 + 0.3 * rng.standard_normal(radiance.shape))
+        noise = np.where(np.isfinite(radiance), noise, np.nan)
+        noisy = drifted._with_radiance(noise)
+        removed = noisy.remove_drift()
+        # an amplitude of the band, 40 km/s, moves an exposure by no more than
+        # twice the band
+        assert np.max(np.abs(self._moved(noisy, removed))) < 80
+
+    @pytest.mark.parametrize(
+        argnames="amplitudes,same",
+        argvalues=[
+            # the centroids can no longer be measured once shifted
+            ([1, np.nan], True),
+            # the centroids do not respond to the shift
+            ([1, 1], True),
+            # the step goes beyond the largest amplitude
+            ([100, 90], False),
+        ],
+    )
+    def test_remove_drift_stops(
+        self,
+        path_test: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        amplitudes: list[float],
+        same: bool,
+    ):
+        """
+        The search for the drift stops where it can go no further.
+
+        It then removes the drift which measured least of those tried,
+        which may be none.
+        """
+        result, drifted, velocity = self._drifted(path_test)
+        hours = drifted._hours()
+        calls = []
+
+        def centroids_exposures(
+            radiance: np.ndarray,
+            velocity: np.ndarray,
+            velocity_band: float,
+            fraction_bright: float,
+            num_min: int,
+        ) -> np.ndarray:
+            """Centroids with the next of the given amplitudes, in km/s."""
+            calls.append(radiance.shape)
+            amplitude = amplitudes[len(calls) - 1]
+            return amplitude * np.sin(2 * np.pi * hours / 2 + 0.3)
+
+        monkeypatch.setattr(
+            soho.sumer._spectrograph,
+            "_centroids_exposures",
+            centroids_exposures,
+        )
+        removed = drifted.remove_drift()
+        assert len(calls) == 2
+        assert (removed is drifted) == same
+
+    @classmethod
+    def _trended(
+        cls,
+        path: pathlib.Path,
+    ) -> tuple[
+        soho.sumer.SpectrographObservation,
+        soho.sumer.SpectrographObservation,
+        np.ndarray,
+    ]:
+        """
+        The test observation with its exposures spread over an hour,
+        the same with a trend of two columns, about 20 km/s, put in from the
+        first exposure to the last, and the velocity of the middle of each
+        column.
+        """
+        result, velocity = cls._spread(path, 1)
+        hours = result._hours()
+        trend = 2 * (hours - hours.mean()) / np.ptp(hours)
+        radiance = _shift_spectra(result._radiance_aligned(), trend[:, np.newaxis])
+        return result, result._with_radiance(radiance), velocity
+
+    @classmethod
+    def _change_trend(
+        cls,
+        observation: soho.sumer.SpectrographObservation,
+        shift: float | np.ndarray = 0,
+    ) -> float:
+        """
+        The change of the centroid from the first exposure to the last, km/s,
+        with the line of each pixel moved toward the blue by a shift, km/s.
+        """
+        return cls._change_plane(observation, along_slit=False, shift=shift)
+
+    def test_remove_trend(self, path_test: pathlib.Path):
+        """A trend put into the spectra is taken out, and the zero stays."""
+        result, trended, velocity = self._trended(path_test)
+        # the band leaves out the wings of the line, so the trend measures
+        # much less than it is
+        change = self._change_trend(trended) - self._change_trend(result)
+        assert abs(change) > 3
+        removed = trended.remove_trend()
+        # what is left, measured as the method measures it,
+        # with the moves it recorded
+        moved = self._moved(trended, removed)
+        assert abs(self._change_trend(trended, moved)) < 0.05
+        assert abs(self._zero(removed) - self._zero(trended)) < 0.05 * u.km / u.s
+        assert removed.outputs is trended.outputs
+        axis_x = removed.axis_detector_x
+        assert set(na.as_named_array(removed.shift_wavelength).shape) == {axis_x}
+        # all of the trend put in is taken out, not only what the band
+        # measures, but for a constant, since each keeps the zero of its own
+        # mean profile, and the trend put in is zero at the middle of the hour
+        # rather than at the middle of the exposures weighted by radiance
+        expected = self._centroids_drift(result.remove_trend())
+        difference = self._centroids_drift(removed) - expected
+        difference = difference - np.nanmedian(difference)
+        assert np.sqrt(np.nanmean(np.square(difference))) < 0.5
+
+    def test_remove_trend_short(self, path_test: pathlib.Path):
+        """Exposures which span less than `span_min` are left alone."""
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path_test,
+            wavelength=_wavelength,
+            order=2,
+        )
+        # the 76 exposures of the pass take about 22 minutes
+        assert result.remove_trend() is result
+        assert result.remove_trend(span_min=0.3 * u.hr) is not result
+
+    def test_remove_trend_tolerance(self, path_test: pathlib.Path):
+        """A trend within the tolerance to begin with is left alone."""
+        result, trended, velocity = self._trended(path_test)
+        assert trended.remove_trend(tolerance=1000 * u.km / u.s) is trended
+
+    def test_remove_trend_no_line(self, path_test: pathlib.Path):
+        """A line far from zero velocity makes no peak in the band."""
+        result, trended, velocity = self._trended(path_test)
+        radiance = trended._radiance_aligned()
+        away = np.full(radiance.shape[0], -12.0)
+        moved = trended._with_radiance(_shift_spectra(radiance, away[:, np.newaxis]))
+        assert moved.remove_trend() is moved
+
+    @pytest.mark.parametrize("case", ["no column", "no data"])
+    def test_remove_trend_nothing(self, path_test: pathlib.Path, case: str):
+        """With no column in the band, or no data, nothing is shifted."""
+        result, trended, velocity = self._trended(path_test)
+        if case == "no column":
+            assert trended.remove_trend(velocity_band=1e-6 * u.km / u.s) is trended
+        else:
+            radiance = np.full_like(trended._radiance_aligned(), np.nan)
+            empty = trended._with_radiance(radiance)
+            assert empty.remove_trend() is empty
+
+    def test_remove_trend_none(self, path_test: pathlib.Path):
+        """With too few bright pixels in every exposure, nothing is shifted."""
+        result, trended, velocity = self._trended(path_test)
+        assert trended.remove_trend(num_min=10_000) is trended
+
+    @pytest.mark.parametrize("seed", [13, 20, 23])
+    def test_remove_trend_noise(self, path_test: pathlib.Path, seed: int):
+        """Without a line in the band, the shift stays within its limit."""
+        result, trended, velocity = self._trended(path_test)
+        radiance = trended._radiance_aligned()
+        rng = np.random.default_rng(seed)
+        noise = np.abs(1 + 0.3 * rng.standard_normal(radiance.shape))
+        noise = np.where(np.isfinite(radiance), noise, np.nan)
+        noisy = trended._with_radiance(noise)
+        removed = noisy.remove_trend()
+        # no more than a change of twice the band, 80 km/s, from the first
+        # exposure to the last, where every exposure is measured
+        assert np.ptp(self._moved(noisy, removed)) < 80 + 1e-6
+
+    @pytest.mark.parametrize(
+        argnames="slopes,same",
+        argvalues=[
+            # the centroids can no longer be measured once shifted
+            ([1, np.nan], True),
+            # the centroids do not respond to the shift
+            ([1, 1], True),
+            # the step goes beyond the largest trend
+            ([100, 90], False),
+        ],
+    )
+    def test_remove_trend_stops(
+        self,
+        path_test: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        slopes: list[float],
+        same: bool,
+    ):
+        """
+        The search for the trend stops where it can go no further.
+
+        It then removes the trend which measured least of those tried,
+        which may be none.
+        """
+        result, trended, velocity = self._trended(path_test)
+        hours = trended._hours()
+        calls = []
+
+        def centroids_blocks(
+            radiance: np.ndarray,
+            velocity: np.ndarray,
+            velocity_band: float,
+            fraction_bright: float,
+            num_min: int,
+            num_block: int,
+        ) -> np.ndarray:
+            """Centroids with the next of the given trends, in km/s per hour."""
+            calls.append(radiance.shape)
+            middles = np.broadcast_to(
+                _middles(hours, num_block), (num_block, num_block)
+            )
+            return slopes[len(calls) - 1] * middles
+
+        monkeypatch.setattr(
+            soho.sumer._spectrograph,
+            "_centroids_blocks",
+            centroids_blocks,
+        )
+        removed = trended.remove_trend()
+        assert len(calls) == 2
+        assert (removed is trended) == same
 
     def test_show_still(self, path_test: pathlib.Path):
         result = soho.sumer.SpectrographObservation.from_level1(
@@ -946,6 +1681,83 @@ class TestSpectrographObservation:
         )
         with pytest.raises(ValueError, match="not a raster"):
             along_slit.show()
+        plt.close("all")
+
+    def test_regrid_wavelength(self, path_test: pathlib.Path):
+        """
+        The spectrum of each pixel on the mean of the wavelengths of the
+        pixels, moved by as many columns as its wavelengths lie from them,
+        with a dead column moved along, and :attr:`shift_wavelength` kept.
+        """
+        result = soho.sumer.SpectrographObservation.from_level1(
+            path=path_test,
+            wavelength=_wavelength,
+            order=2,
+        ).trim_slit()
+        axis_y = result.axis_detector_y
+        part = result[{axis_y: slice(10, 13)}]
+        assert part.regrid_wavelength() is part
+        radiance = part._radiance_aligned()
+        dead = radiance.shape[~0] // 2
+        radiance[..., dead] = np.nan
+        part = part._with_radiance(radiance)
+        # the wavelengths of three rows moved by -2, 0, and 2 columns,
+        # a tilt whose mean is zero
+        edges = part.inputs.wavelength
+        dispersion = np.mean(np.diff(edges.ndarray))
+        column = (_wavelength + dispersion).to_value(
+            u.km / u.s,
+            equivalencies=u.doppler_optical(_wavelength),
+        )
+        whole = np.array([-2, 0, 2])
+        moved = part._with_shift(whole * column, axis_y)
+        regridded = moved.regrid_wavelength()
+        assert set(regridded.inputs.wavelength.shape) == {part.axis_wavelength}
+        assert np.allclose(regridded.inputs.wavelength.ndarray, edges.ndarray)
+        assert regridded.shift_wavelength is moved.shift_wavelength
+        expected = radiance.copy()
+        expected[:, 0, 2:] = radiance[:, 0, :-2]
+        expected[:, 2, :-2] = radiance[:, 2, 2:]
+        result_radiance = regridded._radiance_aligned()
+        # away from the ends, where a move of a whole number of columns
+        # lies on the edge of the next column
+        inside = slice(3, -3)
+        assert np.allclose(
+            result_radiance[..., inside],
+            expected[..., inside],
+            equal_nan=True,
+        )
+        # the dead column moves with the spectrum, and leaves the columns
+        # beside it with data
+        assert np.all(np.isnan(result_radiance[:, 0, dead + 2]))
+        assert np.all(np.isnan(result_radiance[:, 2, dead - 2]))
+        assert np.any(np.isfinite(result_radiance[:, 0, dead]))
+
+    def test_regrid_wavelength_removed(self, path_test: pathlib.Path):
+        """
+        Once resampled onto one set of wavelengths, the spectra measure as
+        the methods measured them on their moved wavelengths.
+        """
+        result, tilted, velocity = self._tilted(path_test)
+        removed = tilted.remove_tilt()
+        regridded = removed.regrid_wavelength()
+        difference = self._centroids(regridded) - self._centroids(removed)
+        assert np.sqrt(np.nanmean(np.square(difference))) < 0.1
+        assert abs(self._change(regridded)) < 0.1
+
+    def test_slice_moved(self, path_test: pathlib.Path):
+        """The moves of the wavelengths are sliced along with the spectra."""
+        result, tilted, velocity = self._tilted(path_test)
+        removed = tilted.remove_tilt()
+        axis_y = removed.axis_detector_y
+        part = removed[{axis_y: slice(2, 10)}]
+        assert na.as_named_array(part.shift_wavelength).shape[axis_y] == 8
+        assert part.trim_slit(fraction=0).outputs.shape[axis_y] == 8
+
+    def test_show_moved(self, path_test: pathlib.Path):
+        """The spectra are shown with the wavelengths of each pixel moved."""
+        result, tilted, velocity = self._tilted(path_test)
+        assert isinstance(tilted.remove_tilt().show(), matplotlib.axes.Axes)
         plt.close("all")
 
     def test_from_level1_timedelta_tolerance(self, path_test: pathlib.Path):
